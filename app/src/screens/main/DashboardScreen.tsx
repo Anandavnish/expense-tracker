@@ -33,6 +33,7 @@ import {
   calculateCreditCardCycleDues,
   calculateAggregateCreditCycleDues,
 } from '../../store/financeStore';
+import { toPaise, fromPaise } from '../../utils/loans';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useKeyboard } from '../../hooks/useKeyboard';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
@@ -160,7 +161,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const {
     accounts,
     transactions,
-    borrows,
+    loans,
+    loanPayments,
     budgetSummaries,
     selectedMonth,
     categories,
@@ -473,26 +475,33 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     0
   );
 
-  // 2. Lent & Borrowed (Using getHistoricalBorrows so past months don't show future borrows, and future months show 0)
+  // 2. Lent & Borrowed (Using getHistoricalBorrows with loans/loanPayments only)
   const effectiveBorrows = useMemo(() => {
-    return getHistoricalBorrows(borrows, transactions, selectedMonth);
-  }, [borrows, transactions, selectedMonth]);
+    return getHistoricalBorrows([], transactions, selectedMonth, loans, loanPayments);
+  }, [transactions, selectedMonth, loans, loanPayments]);
 
-  let totalLent = 0;
-  let totalBorrowed = 0;
-  let pendingLentCount = 0;
-  let pendingBorrowedCount = 0;
+  const lentPeople = new Set<string>();
+  const borrowedPeople = new Set<string>();
+  let totalLentPaise = 0;
+  let totalBorrowedPaise = 0;
 
   effectiveBorrows.forEach((b) => {
-    const { type } = parseBorrowDetails(b, transactions);
+    const { type, displayName } = parseBorrowDetails(b, transactions);
+    const personKey = (displayName || b.person_name || '').trim().toLowerCase();
+    const amtPaise = toPaise(Number(b.amount || 0));
     if (type === 'borrowed') {
-      totalBorrowed += Number(b.amount || 0);
-      pendingBorrowedCount += 1;
+      totalBorrowedPaise += amtPaise;
+      borrowedPeople.add(personKey || b.id);
     } else {
-      totalLent += Number(b.amount || 0);
-      pendingLentCount += 1;
+      totalLentPaise += amtPaise;
+      lentPeople.add(personKey || b.id);
     }
   });
+
+  const totalLent = fromPaise(totalLentPaise);
+  const totalBorrowed = fromPaise(totalBorrowedPaise);
+  const pendingLentCount = lentPeople.size;
+  const pendingBorrowedCount = borrowedPeople.size;
 
   // 3. Credit Card Accounts calculations
   const creditAccounts = useMemo(() => {
@@ -530,10 +539,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       return 0;
     }
     if (isPastMonth) {
-      return calculateHistoricalNetWorth(accounts, borrows, transactions, selectedMonth);
+      return calculateHistoricalNetWorth(accounts, [], transactions, selectedMonth, loans, loanPayments);
     }
-    return calculateNetWorth(accounts, borrows, transactions);
-  }, [accounts, borrows, transactions, selectedMonth, isPastMonth, isFutureMonth]);
+    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
+  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments]);
 
   const formattedNetWorth = fullNetWorth < 0
     ? `−₹${Math.abs(fullNetWorth).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
@@ -565,7 +574,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   // Net Worth delta comparing current/selected month closing against previous month's closing net worth
   const netWorthDelta = useMemo(() => {
     if (isFutureMonth || !previousMonthStr) return null;
-    const prevNetWorth = calculateHistoricalNetWorth(accounts, borrows, transactions, previousMonthStr);
+    const prevNetWorth = calculateHistoricalNetWorth(accounts, [], transactions, previousMonthStr, loans, loanPayments);
     if (prevNetWorth === 0 && fullNetWorth === 0) return null;
     const diff = fullNetWorth - prevNetWorth;
     let pct: number | null = null;
@@ -578,7 +587,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       pct,
       prevNetWorth,
     };
-  }, [accounts, borrows, transactions, previousMonthStr, fullNetWorth, isFutureMonth]);
+  }, [accounts, transactions, previousMonthStr, fullNetWorth, isFutureMonth, loans, loanPayments]);
 
   // Live monthly expenses excluding Credit Card Payment debt settlements
   const totalActualOperatingExpenses = useMemo(() => {

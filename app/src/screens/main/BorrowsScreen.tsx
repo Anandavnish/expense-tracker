@@ -9,6 +9,7 @@ import {
   Modal,
   Switch,
   Platform,
+  Alert,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -18,18 +19,16 @@ import DateTimePicker, { DateTimePickerEvent } from '@react-native-community/dat
 import * as Haptics from 'expo-haptics';
 
 import { useAuthStore } from '../../store/authStore';
-import { useFinanceStore, parseBorrowDetails } from '../../store/financeStore';
+import { useFinanceStore } from '../../store/financeStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { SPACING, TYPOGRAPHY, ThemeColors } from '../../theme/tokens';
 import { TactileButton } from '../../components/TactileButton';
 import { InlineError } from '../../components/InlineError';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
-import { Borrow, BorrowType } from '../../types/database';
+import { Loan, LoanType } from '../../types/database';
 import { BankLogo } from '../../components/BankLogo';
-import {
-  buildPersonLedgers,
-  PersonLedger,
-} from '../../utils/personLedger';
+import { PersonLedger } from '../../utils/personLedger';
+import { buildPersonLedgersFromLoans } from '../../utils/loans';
 
 export const BorrowsScreen = () => {
   const insets = useSafeAreaInsets();
@@ -46,13 +45,15 @@ export const BorrowsScreen = () => {
   const { user } = useAuthStore();
   const { accent, colors } = useSettingsStore();
   const {
-    borrows,
+    loans,
+    loanPayments,
     transactions,
     accounts,
-    addBorrowWithTransactionOptimistic,
-    updateBorrowWithTransactionOptimistic,
-    settlePersonLedgerOptimistic,
-    deleteBorrowOptimistic,
+    createLoan,
+    settlePersonLoans,
+    updateLoan,
+    deleteLoan,
+    deleteTransactionOptimistic,
     inlineError,
     setInlineError,
   } = useFinanceStore();
@@ -66,7 +67,7 @@ export const BorrowsScreen = () => {
 
   // Add Modal State
   const [showAddModal, setShowAddModal] = useState(false);
-  const [addType, setAddType] = useState<BorrowType>('lent');
+  const [addType, setAddType] = useState<LoanType>('lent');
   const [personName, setPersonName] = useState('');
   const [amount, setAmount] = useState('');
   const [selectedAccountId, setSelectedAccountId] = useState<string>(() => {
@@ -80,9 +81,9 @@ export const BorrowsScreen = () => {
   const [addError, setAddError] = useState<string | null>(null);
   const [isSubmittingAdd, setIsSubmittingAdd] = useState(false);
 
-  // Edit Modal State (for editing a specific borrow entry)
-  const [editBorrowItem, setEditBorrowItem] = useState<Borrow | null>(null);
-  const [editType, setEditType] = useState<BorrowType>('lent');
+  // Edit Modal State (for editing a specific loan entry)
+  const [editLoanItem, setEditLoanItem] = useState<Loan | null>(null);
+  const [editType, setEditType] = useState<LoanType>('lent');
   const [editPersonName, setEditPersonName] = useState('');
   const [editAmount, setEditAmount] = useState('');
   const [editAccountId, setEditAccountId] = useState<string>('');
@@ -105,7 +106,7 @@ export const BorrowsScreen = () => {
   const [isSubmittingSettle, setIsSubmittingSettle] = useState(false);
 
   // Delete Modal State
-  const [borrowToDelete, setBorrowToDelete] = useState<Borrow | null>(null);
+  const [loanToDelete, setLoanToDelete] = useState<Loan | null>(null);
   const [deleteLinkedTx, setDeleteLinkedTx] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -124,10 +125,10 @@ export const BorrowsScreen = () => {
     return eligibleAccounts;
   }, [accounts, eligibleAccounts, editType]);
 
-  // Unified Person Ledgers (Core Auto-Merge Data Source)
+  // Unified Person Ledgers (built from loans and loan payments)
   const personLedgers = useMemo(() => {
-    return buildPersonLedgers(borrows, transactions, accounts);
-  }, [borrows, transactions, accounts]);
+    return buildPersonLedgersFromLoans(loans || [], loanPayments || [], transactions, accounts);
+  }, [loans, loanPayments, transactions, accounts]);
 
   // Executive summary metrics
   const { totalPendingLent, totalPendingBorrowed, pendingContactCount } = useMemo(() => {
@@ -260,7 +261,7 @@ export const BorrowsScreen = () => {
   };
 
   // Open Add Modal
-  const handleOpenAddModal = (direction: BorrowType = 'lent', prefillName = '') => {
+  const handleOpenAddModal = (direction: LoanType = 'lent', prefillName = '') => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
     setAddType(direction);
     setPersonName(prefillName);
@@ -278,7 +279,7 @@ export const BorrowsScreen = () => {
     setShowAddModal(true);
   };
 
-  // Submit Add Borrow
+  // Submit Add Loan
   const handleSaveAddBorrow = async () => {
     if (!user) return;
     if (isSubmittingAddRef.current) return;
@@ -302,21 +303,22 @@ export const BorrowsScreen = () => {
     setIsSubmittingAdd(true);
 
     try {
-      const res = await addBorrowWithTransactionOptimistic({
-        user_id: user.id,
+      const roundedAmount = Number(numAmount.toFixed(2));
+      const dateStr = addDate ? addDate.slice(0, 10) : formatLocalDate(new Date());
+      const res = await createLoan({
         person_name: personName.trim(),
-        amount: numAmount,
         type: addType,
-        date: addDate,
+        principal: roundedAmount,
+        date: dateStr,
         account_id: connectToAccount ? selectedAccountId : null,
-        note: addNote.trim() || null,
       });
 
       if (res.success) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         setShowAddModal(false);
       } else {
-        setAddError(res.error || 'Failed to save borrow entry');
+        Alert.alert('Cannot Add Loan', res.error || 'Failed to save loan entry');
+        setAddError(res.error || 'Failed to save loan entry');
       }
     } finally {
       isSubmittingAddRef.current = false;
@@ -329,13 +331,12 @@ export const BorrowsScreen = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
     setSettlePersonItem(person);
 
-    // Direction: If netBalance > 0 (they owe me), I receive repayment.
-    // If netBalance < 0 (I owe them), I pay repayment.
-    const isReceiving = person.netBalance >= 0;
+    // Direction: If they owe money, user receives repayment; if user owes, user pays repayment.
+    const isReceiving = person.pendingLent > 0 || person.netBalance >= 0;
     setSettleDirection(isReceiving ? 'received' : 'paid');
 
-    const outstanding = Math.abs(person.netBalance);
-    setSettleAmount(outstanding > 0 ? String(outstanding) : '');
+    const outstanding = isReceiving ? person.pendingLent : person.pendingBorrowed;
+    setSettleAmount(outstanding > 0 ? String(outstanding) : (Math.abs(person.netBalance) > 0 ? String(Math.abs(person.netBalance)) : ''));
     setSettleMode('with_account');
     setSettleDate(new Date().toISOString().substring(0, 10));
     setShowSettleDatePicker(false);
@@ -366,18 +367,22 @@ export const BorrowsScreen = () => {
     isSubmittingSettleRef.current = true;
     setIsSubmittingSettle(true);
     try {
-      const res = await settlePersonLedgerOptimistic({
-        personName: settlePersonItem.personName,
-        amount: numAmt,
-        direction: settleDirection,
-        depositAccountId: settleMode === 'with_account' ? settleAccountId : null,
-        date: settleDate,
-        note: settleNote.trim() || null,
+      const roundedAmount = Number(numAmt.toFixed(2));
+      const dateStr = settleDate ? settleDate.slice(0, 10) : formatLocalDate(new Date());
+      const res = await settlePersonLoans({
+        person_name: settlePersonItem.personName,
+        type: settleDirection === 'received' ? 'lent' : 'borrowed',
+        amount: roundedAmount,
+        date: dateStr,
+        account_id: settleMode === 'with_account' ? settleAccountId : null,
       });
 
       if (res.success) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         setSettlePersonItem(null);
+      } else {
+        Alert.alert('Cannot Settle Debt', res.error || 'Failed to settle loans');
+        setInlineError(res.error || 'Failed to settle loans');
       }
     } finally {
       isSubmittingSettleRef.current = false;
@@ -385,37 +390,36 @@ export const BorrowsScreen = () => {
     }
   };
 
-  // Open Edit Modal for a specific borrow entry
-  const handleOpenEditBorrow = (borrow: Borrow) => {
+  // Open Edit Modal for a specific loan entry
+  const handleOpenEditLoan = (loan: Loan) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-    const { displayName, type } = parseBorrowDetails(borrow, transactions);
-    const linkedTx = borrow.linked_transaction_id
-      ? transactions.find((t) => t.id === borrow.linked_transaction_id)
-      : null;
-
-    setEditBorrowItem(borrow);
-    setEditType(type);
-    setEditPersonName(displayName);
-    setEditAmount(String(linkedTx?.amount ?? borrow.amount));
-    setEditDate(linkedTx?.date ?? borrow.date ?? new Date().toISOString().substring(0, 10));
-    setEditNote(linkedTx?.note ?? '');
+    setEditLoanItem(loan);
+    setEditType(loan.type);
+    setEditPersonName(loan.person_name);
+    setEditAmount(String(loan.principal));
+    setEditDate(loan.date || formatLocalDate(new Date()));
+    setEditNote('');
     setEditError(null);
     setShowEditDatePicker(false);
+
+    const linkedTx = loan.linked_transaction_id
+      ? transactions.find((t) => t.id === loan.linked_transaction_id)
+      : null;
 
     if (linkedTx?.account_id) {
       setEditAccountId(linkedTx.account_id);
       setEditConnectToAccount(true);
     } else {
       setEditConnectToAccount(false);
-      const availableAccs = type === 'lent' ? accounts : eligibleAccounts;
+      const availableAccs = loan.type === 'lent' ? accounts : eligibleAccounts;
       const defaultAcc = availableAccs.find((a) => a.type === 'bank') || availableAccs[0];
       if (defaultAcc) setEditAccountId(defaultAcc.id);
     }
   };
 
-  // Submit Edit Borrow
-  const handleSaveEditBorrow = async () => {
-    if (!editBorrowItem) return;
+  // Submit Edit Loan
+  const handleSaveEditLoan = async () => {
+    if (!editLoanItem) return;
     if (isSubmittingEditRef.current) return;
     const numAmount = parseFloat(editAmount);
 
@@ -437,21 +441,22 @@ export const BorrowsScreen = () => {
     setIsSubmittingEdit(true);
 
     try {
-      const res = await updateBorrowWithTransactionOptimistic({
-        borrowId: editBorrowItem.id,
+      const roundedAmount = Number(numAmount.toFixed(2));
+      const dateStr = editDate ? editDate.slice(0, 10) : formatLocalDate(new Date());
+      const res = await updateLoan({
+        loan_id: editLoanItem.id,
         person_name: editPersonName.trim(),
-        amount: numAmount,
-        type: editType,
-        date: editDate,
-        account_id: editConnectToAccount ? editAccountId : null,
-        note: editNote.trim() || null,
+        principal: roundedAmount,
+        date: dateStr,
+        due_date: editLoanItem.due_date || null,
       });
 
       if (res.success) {
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        setEditBorrowItem(null);
+        setEditLoanItem(null);
       } else {
-        setEditError(res.error || 'Failed to update borrow entry');
+        Alert.alert('Cannot Update Loan', res.error || 'Failed to update loan');
+        setEditError(res.error || 'Failed to update loan');
       }
     } finally {
       isSubmittingEditRef.current = false;
@@ -459,15 +464,25 @@ export const BorrowsScreen = () => {
     }
   };
 
-  // Delete Borrow Entry
+  // Delete Loan Entry
   const handleConfirmDelete = async () => {
-    if (!borrowToDelete) return;
+    if (!loanToDelete) return;
     setIsDeleting(true);
     try {
-      const res = await deleteBorrowOptimistic(borrowToDelete.id, deleteLinkedTx);
+      const linkedTxId = loanToDelete.linked_transaction_id;
+      const shouldDeleteTx = deleteLinkedTx && Boolean(linkedTxId);
+
+      const res = await deleteLoan(loanToDelete.id);
       if (res.success) {
+        if (shouldDeleteTx && linkedTxId) {
+          try {
+            await deleteTransactionOptimistic(linkedTxId);
+          } catch {}
+        }
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
-        setBorrowToDelete(null);
+        setLoanToDelete(null);
+      } else {
+        Alert.alert('Cannot Delete Loan', res.error || 'Failed to delete loan');
       }
     } finally {
       setIsDeleting(false);
@@ -851,8 +866,8 @@ export const BorrowsScreen = () => {
                         typeColor = colors.warning;
                       }
 
-                      const borrowObj = entry.borrowId
-                        ? borrows.find((b) => b.id === entry.borrowId)
+                      const loanObj = entry.borrowId
+                        ? loans.find((l) => l.id === entry.borrowId)
                         : null;
 
                       return (
@@ -948,10 +963,10 @@ export const BorrowsScreen = () => {
                                 </TouchableOpacity>
                               ) : null}
 
-                              {borrowObj && (
+                              {loanObj && (
                                 <>
                                   <TouchableOpacity
-                                    onPress={() => handleOpenEditBorrow(borrowObj)}
+                                    onPress={() => handleOpenEditLoan(loanObj)}
                                     hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                                     style={dynamicStyles.miniIconBtn}
                                   >
@@ -959,7 +974,7 @@ export const BorrowsScreen = () => {
                                   </TouchableOpacity>
 
                                   <TouchableOpacity
-                                    onPress={() => setBorrowToDelete(borrowObj)}
+                                    onPress={() => setLoanToDelete(loanObj)}
                                     hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
                                     style={dynamicStyles.miniIconBtn}
                                   >
@@ -1663,13 +1678,13 @@ export const BorrowsScreen = () => {
       </Modal>
 
       {/* ========================================================================= */}
-      {/* 7. EDIT BORROW ENTRY MODAL                                                */}
+      {/* 7. EDIT LOAN ENTRY MODAL                                                   */}
       {/* ========================================================================= */}
       <Modal
-        visible={!!editBorrowItem}
+        visible={!!editLoanItem}
         transparent
         animationType="slide"
-        onRequestClose={() => setEditBorrowItem(null)}
+        onRequestClose={() => setEditLoanItem(null)}
       >
         <View style={dynamicStyles.modalBackdrop}>
           <View style={[dynamicStyles.modalContainer, { maxHeight: '90%' }]}>
@@ -1679,7 +1694,7 @@ export const BorrowsScreen = () => {
                 <Text style={dynamicStyles.modalSubtitle}>Modify record amount, account or date</Text>
               </View>
               <TouchableOpacity
-                onPress={() => setEditBorrowItem(null)}
+                onPress={() => setEditLoanItem(null)}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 style={dynamicStyles.modalCloseBtn}
               >
@@ -1827,14 +1842,14 @@ export const BorrowsScreen = () => {
 
             <View style={dynamicStyles.modalFooter}>
               <TouchableOpacity
-                onPress={() => setEditBorrowItem(null)}
+                onPress={() => setEditLoanItem(null)}
                 style={dynamicStyles.cancelBtn}
               >
                 <Text style={dynamicStyles.cancelBtnText}>Cancel</Text>
               </TouchableOpacity>
 
               <TactileButton
-                onPress={handleSaveEditBorrow}
+                onPress={handleSaveEditLoan}
                 disabled={isSubmittingEdit}
                 style={[dynamicStyles.submitBtn, { backgroundColor: accent.hex }]}
               >
@@ -1850,13 +1865,13 @@ export const BorrowsScreen = () => {
       </Modal>
 
       {/* ========================================================================= */}
-      {/* 8. DELETE BORROW CONFIRMATION MODAL                                       */}
+      {/* 8. DELETE LOAN CONFIRMATION MODAL                                         */}
       {/* ========================================================================= */}
       <Modal
-        visible={!!borrowToDelete}
+        visible={!!loanToDelete}
         transparent
         animationType="fade"
-        onRequestClose={() => setBorrowToDelete(null)}
+        onRequestClose={() => setLoanToDelete(null)}
       >
         <View style={dynamicStyles.modalBackdrop}>
           <View style={dynamicStyles.deleteDialogCard}>
@@ -1869,7 +1884,7 @@ export const BorrowsScreen = () => {
               Are you sure you want to delete this borrow entry?
             </Text>
 
-            {borrowToDelete?.linked_transaction_id && (
+            {loanToDelete?.linked_transaction_id && (
               <View style={dynamicStyles.deleteOptionRow}>
                 <Switch
                   value={deleteLinkedTx}
@@ -1885,7 +1900,7 @@ export const BorrowsScreen = () => {
 
             <View style={dynamicStyles.deleteActionsRow}>
               <TouchableOpacity
-                onPress={() => setBorrowToDelete(null)}
+                onPress={() => setLoanToDelete(null)}
                 style={dynamicStyles.deleteCancelBtn}
               >
                 <Text style={dynamicStyles.deleteCancelText}>Keep</Text>

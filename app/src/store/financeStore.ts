@@ -12,9 +12,19 @@ import {
   BorrowType,
   Budget,
   BudgetSummary,
+  Loan,
+  LoanPayment,
+  LoanType,
 } from '../types/database';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { useMerchantRulesStore } from './merchantRulesStore';
+import {
+  formatLocalDate,
+  calculateOutstanding,
+  toPaise,
+  fromPaise,
+  compareBorrowsVsLoansAudit,
+} from '../utils/loans';
 
 export const getStorageKey = (userId?: string | null) => {
   return `@finance_store_cache_${userId || 'default'}_v3`;
@@ -117,27 +127,42 @@ export const removeAccountMetadata = async (
 
 export const hydrateTransactions = (
   transactions: Transaction[],
-  borrows: Borrow[]
+  borrows: Borrow[] = [],
+  loans: Loan[] = [],
+  loanPayments: LoanPayment[] = []
 ): Transaction[] => {
-  const borrowMap = new Map<string, Borrow>();
-  borrows.forEach((b) => {
-    if (b.linked_transaction_id) {
-      borrowMap.set(b.linked_transaction_id, b);
+  const loanMap = new Map<string, Loan>();
+  (loans || []).forEach((l) => {
+    if (l.linked_transaction_id) {
+      loanMap.set(l.linked_transaction_id, l);
+    }
+  });
+
+  const paymentMap = new Map<string, LoanPayment>();
+  (loanPayments || []).forEach((p) => {
+    if (p.linked_transaction_id) {
+      paymentMap.set(p.linked_transaction_id, p);
     }
   });
 
   return transactions.map((tx) => {
-    const linkedBorrow = borrowMap.get(tx.id);
+    const linkedLoan = loanMap.get(tx.id);
+    const linkedPayment = paymentMap.get(tx.id);
     let friendName = tx.friend_name || null;
     let isPaidByFriend = Boolean(tx.paid_by_friend);
 
-    if (
-      linkedBorrow &&
-      (linkedBorrow.type === 'borrowed' || linkedBorrow.person_name?.startsWith('[BORROWED]'))
-    ) {
+    if (linkedLoan && linkedLoan.type === 'borrowed') {
       isPaidByFriend = true;
       if (!friendName) {
-        friendName = linkedBorrow.person_name.replace(/^\[BORROWED\]\s*/i, '').trim();
+        friendName = linkedLoan.person_name.trim();
+      }
+    } else if (linkedPayment) {
+      const parentLoan = loans.find((l) => l.id === linkedPayment.loan_id);
+      if (parentLoan && parentLoan.type === 'borrowed') {
+        isPaidByFriend = true;
+        if (!friendName) {
+          friendName = parentLoan.person_name.trim();
+        }
       }
     } else if (tx.note && /\[Paid by ([^\]]+)\]/i.test(tx.note)) {
       const match = tx.note.match(/\[Paid by ([^\]]+)\]/i);
@@ -166,6 +191,8 @@ const persistFinanceCache = (
     accounts: Account[];
     transactions: Transaction[];
     borrows: Borrow[];
+    loans?: Loan[];
+    loanPayments?: LoanPayment[];
     budgets: Budget[];
     budgetSummaries: BudgetSummary[];
     currentUserId?: string | null;
@@ -178,6 +205,8 @@ const persistFinanceCache = (
   const filteredAccounts = state.accounts.filter((a) => a.user_id === state.currentUserId);
   const filteredTransactions = state.transactions.filter((t) => t.user_id === state.currentUserId);
   const filteredBorrows = state.borrows.filter((b) => b.user_id === state.currentUserId);
+  const filteredLoans = (state.loans || []).filter((l) => l.user_id === state.currentUserId);
+  const filteredLoanPayments = (state.loanPayments || []).filter((lp) => lp.user_id === state.currentUserId);
   const filteredBudgets = state.budgets.filter((bg) => bg.user_id === state.currentUserId);
 
   AsyncStorage.setItem(
@@ -186,6 +215,8 @@ const persistFinanceCache = (
       accounts: filteredAccounts,
       transactions: filteredTransactions,
       borrows: filteredBorrows,
+      loans: filteredLoans,
+      loanPayments: filteredLoanPayments,
       budgets: filteredBudgets,
       budgetSummaries: state.budgetSummaries,
     })
@@ -312,8 +343,10 @@ export const parseBorrowDetails = (
 
 export const calculateNetWorth = (
   accounts: Account[],
-  borrows: Borrow[],
-  transactions?: Transaction[]
+  borrows: Borrow[] = [],
+  transactions?: Transaction[],
+  loans?: Loan[],
+  loanPayments?: LoanPayment[]
 ): number => {
   const liquidAccounts = accounts.filter(
     (a) => a.type === 'bank' || a.type === 'cash'
@@ -323,18 +356,27 @@ export const calculateNetWorth = (
     0
   );
 
-  const pendingBorrows = borrows.filter((b) => b.status === 'pending');
   let totalLent = 0;
   let totalBorrowed = 0;
 
-  pendingBorrows.forEach((b) => {
-    const { type } = parseBorrowDetails(b, transactions);
-    if (type === 'borrowed') {
-      totalBorrowed += Number(b.amount || 0);
-    } else {
-      totalLent += Number(b.amount || 0);
-    }
-  });
+  const effectiveLoans = loans ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loans : []);
+  const effectivePayments = loanPayments ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loanPayments : []);
+
+  if (effectiveLoans && effectiveLoans.length > 0) {
+    let lentPaise = 0;
+    let borrowedPaise = 0;
+    effectiveLoans.forEach((loan) => {
+      const out = calculateOutstanding(loan, effectivePayments);
+      const outPaise = toPaise(out);
+      if (loan.type === 'lent') {
+        lentPaise += outPaise;
+      } else {
+        borrowedPaise += outPaise;
+      }
+    });
+    totalLent = fromPaise(lentPaise);
+    totalBorrowed = fromPaise(borrowedPaise);
+  }
 
   const creditAccounts = accounts.filter((a) => a.type === 'credit_card');
   const totalCreditDebt = creditAccounts.reduce(
@@ -606,9 +648,17 @@ export const getHistoricalAccountBalances = (
   futureTransactions.forEach((tx) => {
     if (!tx.account_id) return;
     let delta = 0;
-    if (tx.type === 'income' || tx.type === 'borrow_taken') {
+    if (
+      tx.type === 'income' ||
+      tx.type === 'borrow_taken' ||
+      (tx.type as string) === 'loan_repayment_received'
+    ) {
       delta = Number(tx.amount || 0);
-    } else if (tx.type === 'expense' || tx.type === 'borrow_given') {
+    } else if (
+      tx.type === 'expense' ||
+      tx.type === 'borrow_given' ||
+      (tx.type as string) === 'loan_repayment_sent'
+    ) {
       delta = -Number(tx.amount || 0);
     }
     deltasByAccount[tx.account_id] = (deltasByAccount[tx.account_id] || 0) + delta;
@@ -635,64 +685,114 @@ export const getHistoricalAccountBalances = (
 export const getHistoricalBorrows = (
   borrows: Borrow[],
   transactions: Transaction[],
-  month: string
+  month: string,
+  loans?: Loan[],
+  loanPayments?: LoanPayment[]
 ): Borrow[] => {
   const currentMonth = getCurrentMonthString();
   if (month > currentMonth) {
     return [];
   }
-  if (month === currentMonth) {
-    return borrows.filter((b) => b.status === 'pending');
-  }
 
-  const [yearStr, monthStr] = month.split('-');
-  const y = parseInt(yearStr, 10);
-  const m = parseInt(monthStr, 10);
-  const lastDay = new Date(y, m, 0).getDate();
-  const lastDateStr = `${month}-${String(lastDay).padStart(2, '0')}`;
+  const effectiveLoans =
+    loans ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loans : undefined);
+  const effectivePayments =
+    loanPayments ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loanPayments : undefined);
 
-  return borrows.filter((b) => {
-    const bDate = (b.date || b.created_at || '').slice(0, 10);
-    // If borrow date did not exist yet or is after this month ended, it did not exist in this snapshot
-    if (!bDate || bDate > lastDateStr) return false;
+  if (effectiveLoans && effectiveLoans.length > 0) {
+    const [yearStr, monthStr] = month.split('-');
+    const y = parseInt(yearStr, 10);
+    const m = parseInt(monthStr, 10);
+    const lastDay = new Date(y, m, 0).getDate();
+    const lastDateStr = `${month}-${String(lastDay).padStart(2, '0')}`;
 
-    const bCreated = (b.created_at || '').slice(0, 10);
-    if (bCreated && bCreated > lastDateStr) return false;
+    const paymentsList = effectivePayments || [];
+    const result: Borrow[] = [];
 
-    // If it is still pending today, it was pending at that month end
-    if (b.status === 'pending') return true;
+    for (const loan of effectiveLoans) {
+      const loanDate = (loan.date || loan.created_at || '').slice(0, 10);
+      if (!loanDate || loanDate > lastDateStr) {
+        continue;
+      }
 
-    // If it was settled, did the settlement occur AFTER this month ended?
-    if (b.linked_transaction_id && transactions) {
-      const linkedTx = transactions.find((t) => t.id === b.linked_transaction_id);
-      if (linkedTx) {
-        const txDate = (linkedTx.date || linkedTx.created_at || '').slice(0, 10);
-        if (txDate > lastDateStr) {
-          return true;
-        }
+      // Payments dated <= month end
+      const paymentsUpToMonthEnd = paymentsList.filter((p) => {
+        if (p.loan_id !== loan.id) return false;
+        const pDate = (p.date || p.created_at || '').slice(0, 10);
+        return pDate <= lastDateStr;
+      });
+
+      const principalPaise = toPaise(loan.principal);
+      const paidPaise = paymentsUpToMonthEnd.reduce((sum, p) => sum + toPaise(p.amount), 0);
+      const remainingPaise = Math.max(0, principalPaise - paidPaise);
+
+      if (remainingPaise > 0) {
+        result.push({
+          id: loan.id,
+          user_id: loan.user_id,
+          person_name: loan.person_name,
+          amount: fromPaise(remainingPaise),
+          type: loan.type,
+          status: 'pending',
+          date: loan.date,
+          linked_transaction_id: loan.linked_transaction_id,
+          created_at: loan.created_at,
+          updated_at: loan.updated_at,
+        });
       }
     }
-    return false;
-  });
+
+    return result;
+  }
+
+  return [];
 };
 
 export const calculateHistoricalNetWorth = (
   accounts: Account[],
-  borrows: Borrow[],
-  transactions: Transaction[],
-  month: string
+  _borrows?: Borrow[],
+  transactions: Transaction[] = [],
+  month: string = getCurrentMonthString(),
+  loans?: Loan[],
+  loanPayments?: LoanPayment[]
 ): number => {
   const currentMonth = getCurrentMonthString();
   if (month > currentMonth) {
     return 0;
   }
   if (month === currentMonth) {
-    return calculateNetWorth(accounts, borrows, transactions);
+    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
   }
 
   const historicalAccounts = getHistoricalAccountBalances(accounts, transactions, month);
-  const activeBorrows = getHistoricalBorrows(borrows, transactions, month);
-  return calculateNetWorth(historicalAccounts, activeBorrows, transactions);
+  const activeLoans = getHistoricalBorrows([], transactions, month, loans, loanPayments);
+
+  const liquidAccounts = historicalAccounts.filter(
+    (a) => a.type === 'bank' || a.type === 'cash'
+  );
+  const liquidTotal = liquidAccounts.reduce(
+    (sum, a) => sum + Number(a.current_balance || 0),
+    0
+  );
+
+  let lentPaise = 0;
+  let borrowedPaise = 0;
+  activeLoans.forEach((l) => {
+    const amtPaise = toPaise(Number(l.amount || 0));
+    if (l.type === 'borrowed') {
+      borrowedPaise += amtPaise;
+    } else {
+      lentPaise += amtPaise;
+    }
+  });
+
+  const creditAccounts = historicalAccounts.filter((a) => a.type === 'credit_card');
+  const totalCreditDebt = creditAccounts.reduce(
+    (sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))),
+    0
+  );
+
+  return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
 };
 
 const sortAccountsByOrder = (accounts: Account[], orderIds: string[] | null): Account[] => {
@@ -734,6 +834,8 @@ interface FinanceState {
   accounts: Account[];
   transactions: Transaction[];
   borrows: Borrow[];
+  loans: Loan[];
+  loanPayments: LoanPayment[];
   budgets: Budget[];
   budgetSummaries: BudgetSummary[];
   selectedMonth: string; // 'YYYY-MM'
@@ -892,6 +994,33 @@ interface FinanceState {
     note?: string
   ) => Promise<{ success: boolean; error?: string }>;
 
+  // Loans v2 Actions
+  fetchLoans: () => Promise<void>;
+  refreshLoansAndCoreData: () => Promise<void>;
+  createLoan: (params: {
+    person_name: string;
+    type: LoanType;
+    principal: number;
+    date?: string;
+    due_date?: string | null;
+    account_id?: string | null;
+  }) => Promise<{ success: boolean; data?: Loan; error?: string }>;
+  settlePersonLoans: (params: {
+    person_name: string;
+    type: LoanType;
+    amount: number;
+    date?: string;
+    account_id?: string | null;
+  }) => Promise<{ success: boolean; data?: LoanPayment[]; error?: string }>;
+  updateLoan: (params: {
+    loan_id: string;
+    person_name: string;
+    principal: number;
+    date: string;
+    due_date?: string | null;
+  }) => Promise<{ success: boolean; data?: Loan; error?: string }>;
+  deleteLoan: (loan_id: string) => Promise<{ success: boolean; error?: string }>;
+
   // Month lock & unlock state
   unlockedMonths: Record<string, number>;
   unlockMonth: (month: string, durationMinutes?: number) => void;
@@ -961,6 +1090,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   accounts: [],
   transactions: [],
   borrows: [],
+  loans: [],
+  loanPayments: [],
   budgets: [],
   budgetSummaries: [],
   selectedMonth: getCurrentMonthString(), // 'YYYY-MM'
@@ -1170,7 +1301,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const borrows = ((parsed.borrows || []) as Borrow[]).filter(
           (b) => b.user_id === effectiveUserId
         );
-        const transactions = hydrateTransactions(rawTransactions, borrows);
+        const loans = ((parsed.loans || []) as Loan[]).filter(
+          (l) => l.user_id === effectiveUserId
+        );
+        const loanPayments = ((parsed.loanPayments || []) as LoanPayment[]).filter(
+          (lp) => lp.user_id === effectiveUserId
+        );
+        const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
         const budgets = ((parsed.budgets || []) as Budget[]).filter(
           (bg) => bg.user_id === effectiveUserId
         );
@@ -1187,6 +1324,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           accounts,
           transactions,
           borrows,
+          loans,
+          loanPayments,
           budgets,
           budgetSummaries: parsed.budgetSummaries || [],
           categories,
@@ -1507,7 +1646,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     try {
 
-      const [accountsRes, txRes, borrowsRes, budgetsRes, summaryRes, cachedOrder, cachedCats, cachedDeleted] = await Promise.all([
+      const [
+        accountsRes,
+        txRes,
+        borrowsRes,
+        loansRes,
+        paymentsRes,
+        budgetsRes,
+        summaryRes,
+        cachedOrder,
+        cachedCats,
+        cachedDeleted,
+      ] = await Promise.all([
         supabase
           .from('accounts')
           .select('*')
@@ -1525,6 +1675,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           .select('*')
           .eq('user_id', userId)
           .order('date', { ascending: false }),
+        supabase
+          .from('loans')
+          .select('*')
+          .eq('user_id', userId)
+          .order('date', { ascending: false })
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('loan_payments')
+          .select('*')
+          .eq('user_id', userId)
+          .order('date', { ascending: false })
+          .order('created_at', { ascending: false }),
         supabase
           .from('budgets')
           .select('*')
@@ -1586,7 +1748,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const accounts = sortAccountsByOrder(deduplicateAccounts(accountsWithMeta), orderIds);
       const rawTransactions = deduplicateTransactions((txRes.data as Transaction[]) || []);
       const borrows = (borrowsRes.data as Borrow[]) || [];
-      const transactions = hydrateTransactions(rawTransactions, borrows);
+      const loans = (!loansRes.error && (loansRes.data as Loan[])) || [];
+      const loanPayments = (!paymentsRes.error && (paymentsRes.data as LoanPayment[])) || [];
+      const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
       let budgets = (budgetsRes.data as Budget[]) || [];
       let budgetSummaries = (summaryRes.data as BudgetSummary[]) || [];
 
@@ -1648,6 +1812,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         accounts,
         transactions,
         borrows,
+        loans,
+        loanPayments,
         budgets,
         budgetSummaries,
         categories,
@@ -1663,8 +1829,16 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       AsyncStorage.setItem(
         getStorageKey(userId),
-        JSON.stringify({ accounts, transactions, borrows, budgets, budgetSummaries })
+        JSON.stringify({ accounts, transactions, borrows, loans, loanPayments, budgets, budgetSummaries })
       ).catch(() => {});
+
+      // Dev-only audit comparing legacy borrows vs new loans (runs under __DEV__ only, zero writes)
+      if (typeof __DEV__ !== 'undefined' && __DEV__) {
+        compareBorrowsVsLoansAudit(borrows, loans, loanPayments, accounts);
+      }
+
+      // Confirm fetchLoans is called on startup
+      await get().fetchLoans();
     } catch (err: any) {
       set({
         isInitialLoading: false,
@@ -1880,6 +2054,46 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             const oldId = payload.old.id;
             set({ borrows: current.filter((b) => b.id !== oldId) });
           }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'loans', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const current = get().loans || [];
+          if (payload.eventType === 'INSERT') {
+            const newLoan = payload.new as Loan;
+            if (!current.some((l) => l.id === newLoan.id)) {
+              set({ loans: [newLoan, ...current] });
+            }
+          } else if (payload.eventType === 'UPDATE') {
+            const updated = payload.new as Loan;
+            set({ loans: current.map((l) => (l.id === updated.id ? updated : l)) });
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = payload.old.id;
+            set({ loans: current.filter((l) => l.id !== oldId) });
+          }
+          persistFinanceCache(get());
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'loan_payments', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const current = get().loanPayments || [];
+          if (payload.eventType === 'INSERT') {
+            const newPayment = payload.new as LoanPayment;
+            if (!current.some((lp) => lp.id === newPayment.id)) {
+              set({ loanPayments: [newPayment, ...current] });
+            }
+          } else if (payload.eventType === 'UPDATE') {
+            const updated = payload.new as LoanPayment;
+            set({ loanPayments: current.map((lp) => (lp.id === updated.id ? updated : lp)) });
+          } else if (payload.eventType === 'DELETE') {
+            const oldId = payload.old.id;
+            set({ loanPayments: current.filter((lp) => lp.id !== oldId) });
+          }
+          persistFinanceCache(get());
         }
       )
       .on(
@@ -4154,12 +4368,221 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
   },
 
+  // Loans v2 Actions
+  fetchLoans: async () => {
+    await get().refreshLoansAndCoreData();
+  },
+
+  refreshLoansAndCoreData: async () => {
+    const uid = get().currentUserId;
+    if (!uid || isGuestUser(uid)) {
+      return;
+    }
+    try {
+      const [loansRes, paymentsRes, accountsRes, txRes] = await Promise.all([
+        supabase
+          .from('loans')
+          .select('*')
+          .eq('user_id', uid)
+          .order('date', { ascending: false })
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('loan_payments')
+          .select('*')
+          .eq('user_id', uid)
+          .order('date', { ascending: false })
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('accounts')
+          .select('*')
+          .eq('user_id', uid)
+          .order('name', { ascending: true }),
+        supabase
+          .from('transactions')
+          .select('*')
+          .eq('user_id', uid)
+          .order('date', { ascending: false })
+          .limit(150),
+      ]);
+
+      const loans = !loansRes.error && loansRes.data ? (loansRes.data as Loan[]) : get().loans || [];
+      const loanPayments = !paymentsRes.error && paymentsRes.data ? (paymentsRes.data as LoanPayment[]) : get().loanPayments || [];
+
+      const currentAccounts = get().accounts || [];
+      const metaMap = new Map(currentAccounts.map((a) => [a.id, a]));
+      const accounts = accountsRes.data
+        ? deduplicateAccounts(
+            (accountsRes.data as Account[]).map((acc) => {
+              const meta = metaMap.get(acc.id);
+              if (!meta) return acc;
+              return {
+                ...acc,
+                billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
+                payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
+                current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+                bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
+                card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
+                custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
+                custom_color: acc.custom_color ?? meta.custom_color ?? null,
+              };
+            })
+          )
+        : currentAccounts;
+
+      const rawTx = txRes.data ? deduplicateTransactions(txRes.data as Transaction[]) : get().transactions;
+      const transactions = hydrateTransactions(rawTx, get().borrows, loans, loanPayments);
+
+      set({
+        loans,
+        loanPayments,
+        accounts,
+        transactions,
+      });
+      persistFinanceCache(get());
+    } catch (err: any) {
+      console.warn('[refreshLoansAndCoreData] Failed to refresh core data:', err?.message || err);
+    }
+  },
+
+  createLoan: async (params: {
+    person_name: string;
+    type: LoanType;
+    principal: number;
+    date?: string;
+    due_date?: string | null;
+    account_id?: string | null;
+  }) => {
+    const uid = get().currentUserId;
+    if (!uid) {
+      return { success: false, error: 'User is not authenticated' };
+    }
+
+    const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const dueDateStr = params.due_date ? params.due_date.trim().slice(0, 10) : null;
+    const roundedPrincipal = Number(params.principal.toFixed(2));
+
+    try {
+      const { data, error } = await supabase.rpc('create_loan', {
+        p_person_name: params.person_name.trim(),
+        p_type: params.type,
+        p_principal: roundedPrincipal,
+        p_date: dateStr,
+        p_due_date: dueDateStr,
+        p_account_id: params.account_id || null,
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+
+      await get().refreshLoansAndCoreData();
+      return { success: true, data: data as Loan };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to create loan' };
+    }
+  },
+
+  settlePersonLoans: async (params: {
+    person_name: string;
+    type: LoanType;
+    amount: number;
+    date?: string;
+    account_id?: string | null;
+  }) => {
+    const uid = get().currentUserId;
+    if (!uid) {
+      return { success: false, error: 'User is not authenticated' };
+    }
+
+    const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const roundedAmount = Number(params.amount.toFixed(2));
+
+    try {
+      const { data, error } = await supabase.rpc('settle_person_loans', {
+        p_person_name: params.person_name.trim(),
+        p_type: params.type,
+        p_amount: roundedAmount,
+        p_date: dateStr,
+        p_account_id: params.account_id || null,
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+
+      await get().refreshLoansAndCoreData();
+      return { success: true, data: (data as LoanPayment[]) || [] };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to settle loans' };
+    }
+  },
+
+  updateLoan: async (params: {
+    loan_id: string;
+    person_name: string;
+    principal: number;
+    date: string;
+    due_date?: string | null;
+  }) => {
+    const uid = get().currentUserId;
+    if (!uid) {
+      return { success: false, error: 'User is not authenticated' };
+    }
+
+    const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const dueDateStr = params.due_date ? params.due_date.trim().slice(0, 10) : null;
+    const roundedPrincipal = Number(params.principal.toFixed(2));
+
+    try {
+      const { data, error } = await supabase.rpc('update_loan', {
+        p_loan_id: params.loan_id,
+        p_person_name: params.person_name.trim(),
+        p_principal: roundedPrincipal,
+        p_date: dateStr,
+        p_due_date: dueDateStr,
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+
+      await get().refreshLoansAndCoreData();
+      return { success: true, data: data as Loan };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to update loan' };
+    }
+  },
+
+  deleteLoan: async (loan_id: string) => {
+    const uid = get().currentUserId;
+    if (!uid) {
+      return { success: false, error: 'User is not authenticated' };
+    }
+
+    try {
+      const { error } = await supabase.rpc('delete_loan', {
+        p_loan_id: loan_id,
+      });
+
+      if (error) {
+        return { success: false, error: error.message };
+      }
+
+      await get().refreshLoansAndCoreData();
+      return { success: true };
+    } catch (err: any) {
+      return { success: false, error: err?.message || 'Failed to delete loan' };
+    }
+  },
+
   clearAllLocalData: async () => {
     const uid = get().currentUserId;
     set({
       accounts: [],
       transactions: [],
       borrows: [],
+      loans: [],
+      loanPayments: [],
       budgets: [],
       budgetSummaries: [],
       lastSyncedAt: null,
@@ -4184,6 +4607,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       accounts: [],
       transactions: [],
       borrows: [],
+      loans: [],
+      loanPayments: [],
       budgets: [],
       budgetSummaries: [],
       categories: DEFAULT_STUDENT_CATEGORIES,

@@ -92,6 +92,7 @@ export const RootNavigator = () => {
   const {
     loadCachedData,
     fetchInitialData,
+    fetchLoans,
     subscribeRealtime,
     unsubscribeRealtime,
   } = useFinanceStore();
@@ -249,6 +250,7 @@ export const RootNavigator = () => {
     if (user) {
       loadCachedData(user.id);
       fetchInitialData(user.id);
+      fetchLoans();
       subscribeRealtime(user.id);
     } else {
       unsubscribeRealtime();
@@ -257,7 +259,7 @@ export const RootNavigator = () => {
     return () => {
       unsubscribeRealtime();
     };
-  }, [user, loadCachedData, fetchInitialData, subscribeRealtime, unsubscribeRealtime]);
+  }, [user, loadCachedData, fetchInitialData, fetchLoans, subscribeRealtime, unsubscribeRealtime]);
 
   const processSharedImage = useCallback(
     async (uri: string) => {

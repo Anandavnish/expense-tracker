@@ -24,7 +24,13 @@ export interface Account {
   updated_at: string;
 }
 
-export type TransactionType = 'income' | 'expense' | 'borrow_given' | 'borrow_taken';
+export type TransactionType =
+  | 'income'
+  | 'expense'
+  | 'borrow_given'
+  | 'borrow_taken'
+  | 'loan_repayment_received'
+  | 'loan_repayment_sent';
 export type TransactionSource = 'manual' | 'screenshot' | 'sms';
 
 export interface Transaction {
@@ -56,6 +62,32 @@ export interface Borrow {
   date: string;
   created_at: string;
   updated_at: string;
+}
+
+export type LoanType = 'lent' | 'borrowed';
+export type LoanStatus = 'pending' | 'settled';
+
+export interface Loan {
+  id: string;
+  user_id: string;
+  person_name: string;
+  type: LoanType;
+  principal: number;
+  date: string; // YYYY-MM-DD
+  due_date: string | null; // YYYY-MM-DD | null
+  linked_transaction_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LoanPayment {
+  id: string;
+  loan_id: string;
+  user_id: string;
+  amount: number;
+  date: string; // YYYY-MM-DD
+  linked_transaction_id: string | null;
+  created_at: string;
 }
 
 export interface Budget {

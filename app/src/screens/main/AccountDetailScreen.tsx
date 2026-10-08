@@ -121,13 +121,13 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
   // Computed account stats
   const totalInflow = useMemo(() => {
     return accountTransactions
-      .filter((t) => t.type === 'income' || t.type === 'borrow_taken')
+      .filter((t) => t.type === 'income' || t.type === 'borrow_taken' || t.type === 'loan_repayment_received')
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
   }, [accountTransactions]);
 
   const totalOutflow = useMemo(() => {
     return accountTransactions
-      .filter((t) => t.type === 'expense' || t.type === 'borrow_given')
+      .filter((t) => t.type === 'expense' || t.type === 'borrow_given' || t.type === 'loan_repayment_sent')
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
   }, [accountTransactions]);
 

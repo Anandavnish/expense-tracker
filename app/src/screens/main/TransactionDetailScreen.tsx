@@ -29,8 +29,9 @@ import {
 } from '../../utils/categoryIcons';
 import {
   getPersonNameFromTransaction,
-  getPersonLedgerByName,
+  normalizePersonName,
 } from '../../utils/personLedger';
+import { status as getLoanStatus, buildPersonLedgersFromLoans } from '../../utils/loans';
 
 export const TransactionDetailScreen = () => {
   const insets = useSafeAreaInsets();
@@ -48,7 +49,8 @@ export const TransactionDetailScreen = () => {
   );
   const accounts = useFinanceStore((s) => s.accounts);
   const categories = useFinanceStore((s) => s.categories);
-  const borrows = useFinanceStore((s) => s.borrows);
+  const loans = useFinanceStore((s) => s.loans);
+  const loanPayments = useFinanceStore((s) => s.loanPayments);
   const updateTransactionOptimistic = useFinanceStore((s) => s.updateTransactionOptimistic);
   const deleteTransactionOptimistic = useFinanceStore((s) => s.deleteTransactionOptimistic);
   const isMonthLocked = useFinanceStore((s) => s.isMonthLocked);
@@ -79,24 +81,73 @@ export const TransactionDetailScreen = () => {
     [accounts, transaction?.account_id]
   );
 
-  const linkedBorrow = useMemo(
-    () => borrows.find((b) => b.linked_transaction_id === transactionId),
-    [borrows, transactionId]
-  );
+  const linkedBorrow = useMemo(() => {
+    // 1. Check if linked to a loan
+    const matchingLoan = (loans || []).find((l) => l.linked_transaction_id === transactionId);
+    if (matchingLoan) {
+      const loanStatus = getLoanStatus(matchingLoan, loanPayments);
+      return {
+        id: matchingLoan.id,
+        user_id: matchingLoan.user_id,
+        person_name: matchingLoan.person_name,
+        amount: matchingLoan.principal,
+        status: loanStatus,
+        type: matchingLoan.type,
+        linked_transaction_id: matchingLoan.linked_transaction_id,
+        date: matchingLoan.date,
+        created_at: matchingLoan.created_at,
+        updated_at: matchingLoan.updated_at,
+      };
+    }
+
+    // 2. Check if linked to a loan repayment
+    const matchingPayment = (loanPayments || []).find((p) => p.linked_transaction_id === transactionId);
+    if (matchingPayment) {
+      const parentLoan = (loans || []).find((l) => l.id === matchingPayment.loan_id);
+      return {
+        id: matchingPayment.id,
+        user_id: matchingPayment.user_id,
+        person_name: parentLoan ? parentLoan.person_name : 'Person',
+        amount: matchingPayment.amount,
+        status: 'settled' as const,
+        type: parentLoan ? (parentLoan.type === 'lent' ? 'borrowed' : 'lent') : 'lent',
+        linked_transaction_id: matchingPayment.linked_transaction_id,
+        date: matchingPayment.date,
+        created_at: matchingPayment.created_at,
+        updated_at: matchingPayment.created_at,
+      };
+    }
+
+    // 3. Fallback: null if not linked to any loan or repayment
+    return null;
+  }, [loans, loanPayments, transactionId]);
 
   const personName = useMemo(() => {
     if (!transaction) return null;
-    return getPersonNameFromTransaction(transaction, borrows);
-  }, [transaction, borrows]);
+    if (loans && loans.length > 0) {
+      const matchingLoan = loans.find((l) => l.linked_transaction_id === transactionId);
+      if (matchingLoan) return normalizePersonName(matchingLoan.person_name);
+      const matchingPayment = (loanPayments || []).find((p) => p.linked_transaction_id === transactionId);
+      if (matchingPayment) {
+        const parentLoan = loans.find((l) => l.id === matchingPayment.loan_id);
+        if (parentLoan) return normalizePersonName(parentLoan.person_name);
+      }
+    }
+    return getPersonNameFromTransaction(transaction, []);
+  }, [transaction, transactionId, loans, loanPayments]);
 
   const personLedger = useMemo(() => {
     if (!personName) return null;
-    return getPersonLedgerByName(personName, borrows, transactions, accounts);
-  }, [personName, borrows, transactions, accounts]);
+    const ledgers = buildPersonLedgersFromLoans(loans || [], loanPayments || [], transactions, accounts);
+    const key = normalizePersonName(personName).toLowerCase();
+    return ledgers.find((pl) => pl.personName.toLowerCase() === key) || null;
+  }, [personName, loans, loanPayments, transactions, accounts]);
+
+  const isLinkedToLoanOrPayment = Boolean(linkedBorrow);
 
   // Screen State
-  const [isEditing, setIsEditing] = useState(initialMode === 'edit');
-  const [deleteModalVisible, setDeleteModalVisible] = useState(initialMode === 'delete');
+  const [isEditing, setIsEditing] = useState(initialMode === 'edit' && !isLinkedToLoanOrPayment);
+  const [deleteModalVisible, setDeleteModalVisible] = useState(initialMode === 'delete' && !isLinkedToLoanOrPayment);
   const [isDeleting, setIsDeleting] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -112,6 +163,7 @@ export const TransactionDetailScreen = () => {
   const [editNote, setEditNote] = useState(() => transaction?.note || '');
 
   const startEditing = () => {
+    if (isLinkedToLoanOrPayment) return;
     if (transaction) {
       setEditAmount(String(transaction.amount));
       setEditType(transaction.type);
@@ -329,7 +381,7 @@ export const TransactionDetailScreen = () => {
                 <Ionicons name="lock-closed" size={13} color={colors.textMuted} />
                 <Text style={styles.lockedHeaderBadgeText}>Locked</Text>
               </TouchableOpacity>
-            ) : (
+            ) : isLinkedToLoanOrPayment ? null : (
               <>
                 <EditButton
                   size={32}
@@ -432,6 +484,13 @@ export const TransactionDetailScreen = () => {
                     </Text>
                   </TouchableOpacity>
                 </View>
+              </View>
+            ) : isLinkedToLoanOrPayment ? (
+              <View style={[styles.linkedNoticeBox, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+                <Ionicons name="information-circle-outline" size={18} color={accent.hex} style={{ marginRight: 8 }} />
+                <Text style={[styles.linkedNoticeText, { color: colors.textSecondary }]}>
+                  Manage this from the Borrows tab
+                </Text>
               </View>
             ) : (
               <View style={styles.quickActionsContainer}>
@@ -889,8 +948,8 @@ export const TransactionDetailScreen = () => {
               </View>
             ) : null}
 
-            {/* Prominent Delete Button at Bottom (Only if not locked) */}
-            {!isLocked && (
+            {/* Prominent Delete Button at Bottom (Only if not locked and not linked to loan) */}
+            {!isLocked && !isLinkedToLoanOrPayment && (
               <TouchableOpacity
                 style={styles.bottomDeleteBtn}
                 onPress={() => setDeleteModalVisible(true)}
@@ -1315,6 +1374,20 @@ const getStyles = (colors: ThemeColors) =>
     flexDirection: 'row',
     gap: SPACING.sm,
     marginBottom: SPACING.lg,
+  },
+  linkedNoticeBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 10,
+    borderWidth: 1,
+    marginBottom: SPACING.lg,
+  },
+  linkedNoticeText: {
+    fontSize: 13,
+    fontWeight: '600',
   },
   quickActionButton: {
     flex: 1,

@@ -9,6 +9,7 @@ import {
   Modal,
   ActivityIndicator,
   BackHandler,
+  Alert,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -20,7 +21,6 @@ import { useAuthStore } from '../../store/authStore';
 import {
   useFinanceStore,
   getCurrentMonthString,
-  parseBorrowDetails,
   getMonthLockStatus,
 } from '../../store/financeStore';
 import { useSettingsStore } from '../../store/settingsStore';
@@ -40,12 +40,14 @@ import { parseReceiptWithGemini } from '../../services/geminiService';
 import { useMerchantRulesStore } from '../../store/merchantRulesStore';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
 import { getCategoryIcon, POPULAR_CATEGORY_TEMPLATES } from '../../utils/categoryIcons';
-import { buildPersonLedgers } from '../../utils/personLedger';
+import { buildPersonLedgersFromLoans } from '../../utils/loans';
 
 interface AddTransactionScreenProps {
   navigation: any;
   route?: any;
 }
+
+const PAID_BY_FRIEND_ENABLED = false;
 
 const formatLocalDate = (d: Date) => {
   const year = d.getFullYear();
@@ -89,11 +91,11 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     accounts,
     categories,
     transactions,
-    borrows,
+    loans,
+    loanPayments,
     addCategory,
     addTransactionOptimistic,
-    addBorrowWithTransactionOptimistic,
-    addPaidByFriendExpenseOptimistic,
+    createLoan,
     isMonthLocked,
   } = useFinanceStore();
 
@@ -104,14 +106,12 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
   const friendSuggestions = useMemo(() => {
     const names = new Set<string>();
-    borrows.forEach((b) => {
-      const { displayName } = parseBorrowDetails(b);
-      if (displayName && displayName !== 'Borrow' && displayName !== 'Unknown') {
-        names.add(displayName);
-      }
+    (loans || []).forEach((l) => {
+      const clean = l.person_name?.trim();
+      if (clean) names.add(clean);
     });
     return Array.from(names).slice(0, 5);
-  }, [borrows]);
+  }, [loans]);
 
   const scrollViewRef = useRef<ScrollView>(null);
 
@@ -195,8 +195,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
   const [formError, setFormError] = useState<string | null>(null);
 
   const personLedgers = useMemo(() => {
-    return buildPersonLedgers(borrows, transactions, accounts);
-  }, [borrows, transactions, accounts]);
+    return buildPersonLedgersFromLoans(loans || [], loanPayments || [], transactions, accounts);
+  }, [loans, loanPayments, transactions, accounts]);
 
   const borrowPersonSuggestions = useMemo(() => {
     const q = personName.trim().toLowerCase();
@@ -920,7 +920,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     return list;
   };
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!user) return;
     const numAmount = parseFloat(amount);
     if (isNaN(numAmount) || numAmount <= 0) {
@@ -928,7 +928,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       return;
     }
 
-    if (type === 'expense' && isPaidByFriend) {
+    if (PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) {
       if (!friendPaidName.trim()) {
         setFormError('Please enter who paid for this expense');
         return;
@@ -970,26 +970,21 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
     setFormError(null);
 
-    if (type === 'expense' && isPaidByFriend) {
-      addPaidByFriendExpenseOptimistic({
-        user_id: user.id,
-        account_id: effectiveAccountId || selectedAccountId || (accounts.length > 0 ? accounts[0].id : null),
-        amount: numAmount,
-        category,
-        friend_name: friendPaidName.trim(),
-        date,
-        note: note.trim() || null,
-      });
-    } else if (type === 'borrow_given' || type === 'borrow_taken') {
-      addBorrowWithTransactionOptimistic({
-        user_id: user.id,
+    if (type === 'borrow_given' || type === 'borrow_taken') {
+      const loanType = type === 'borrow_taken' ? 'borrowed' : 'lent';
+      const roundedAmount = Number(numAmount.toFixed(2));
+      const dateStr = date ? date.slice(0, 10) : formatLocalDate(new Date());
+      const res = await createLoan({
         person_name: personName.trim(),
-        amount: numAmount,
-        type: type === 'borrow_taken' ? 'borrowed' : 'lent',
-        date,
-        account_id: effectiveAccountId,
-        note: note.trim() || null,
+        type: loanType,
+        principal: roundedAmount,
+        date: dateStr,
+        account_id: effectiveAccountId || null,
       });
+      if (!res.success) {
+        Alert.alert('Loan Error', res.error || 'Failed to save loan entry');
+        return;
+      }
     } else {
       addTransactionOptimistic({
         user_id: user.id,
@@ -1253,7 +1248,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
           {/* 3. Account / Money Source Picker (Source to deduct from - Wrapping Grid) */}
           <View style={styles.section}>
             <Text style={styles.sectionLabel}>
-              {isPaidByFriend
+              {PAID_BY_FRIEND_ENABLED && isPaidByFriend
                 ? 'MONEY SOURCE (DEFAULT ACCOUNT TO SETTLE FROM)'
                 : `MONEY SOURCE (DEDUCT FROM)${!selectedAccountId ? ' • Select source' : ''}`}
             </Text>
@@ -1320,7 +1315,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                 );
               })}
 
-              {type === 'expense' && (
+              {PAID_BY_FRIEND_ENABLED && type === 'expense' && (
                 <TouchableOpacity
                   key="paid_by_friend_source"
                   onPress={() => {
@@ -1386,7 +1381,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
               )}
             </View>
 
-            {type === 'expense' && isPaidByFriend && (
+            {PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend && (
               <>
                 <View style={styles.friendBoxContainer}>
                   <Text style={styles.friendInputLabel}>WHO PAID FOR THIS?</Text>

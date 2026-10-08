@@ -10,6 +10,7 @@ import { getCategoryIcon, getCategoryColor } from '../utils/categoryIcons';
 import { BankLogo } from './BankLogo';
 import { EditButton } from './EditButton';
 import { useFinanceStore } from '../store/financeStore';
+import { status as getLoanStatus } from '../utils/loans';
 
 export interface TransactionRowProps {
   transaction: Transaction;
@@ -26,6 +27,8 @@ const typeLabels: Record<TransactionType, string> = {
   expense: 'EXPENSE',
   borrow_given: 'LENT',
   borrow_taken: 'BORROWED',
+  loan_repayment_received: 'REPAYMENT',
+  loan_repayment_sent: 'REPAYMENT',
 };
 
 const TransactionRowComponent: React.FC<TransactionRowProps> = ({
@@ -43,13 +46,24 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   const account = useFinanceStore(
     React.useCallback((s) => s.accounts.find((a) => a.id === transaction.account_id), [transaction.account_id])
   );
-  const linkedBorrow = useFinanceStore(
-    React.useCallback((s) => s.borrows.find((b) => b.linked_transaction_id === transaction.id), [transaction.id])
+  const linkedLoan = useFinanceStore(
+    React.useCallback((s) => (s.loans || []).find((l) => l.linked_transaction_id === transaction.id), [transaction.id])
   );
-  const isBorrowSettled = linkedBorrow?.status === 'settled';
+  const linkedPayment = useFinanceStore(
+    React.useCallback((s) => (s.loanPayments || []).find((p) => p.linked_transaction_id === transaction.id), [transaction.id])
+  );
+  const loanPayments = useFinanceStore((s) => s.loanPayments);
 
-  const isIncome = transaction.type === 'income';
-  const isExpense = transaction.type === 'expense';
+  const isBorrowSettled = React.useMemo(() => {
+    if (linkedPayment) return true;
+    if (linkedLoan) {
+      return getLoanStatus(linkedLoan, loanPayments) === 'settled';
+    }
+    return false;
+  }, [linkedPayment, linkedLoan, loanPayments]);
+
+  const isIncome = transaction.type === 'income' || transaction.type === 'loan_repayment_received';
+  const isExpense = transaction.type === 'expense' || transaction.type === 'loan_repayment_sent';
   const isBorrowTaken = transaction.type === 'borrow_taken';
   const isBorrowGiven = transaction.type === 'borrow_given';
   const isCreditCardPayment = transaction.category === 'Credit Card Payment';
@@ -95,7 +109,10 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
     }
   };
 
+  const isLinkedToLoanOrPayment = Boolean(linkedLoan || linkedPayment);
+
   const handleEditPress = () => {
+    if (isLinkedToLoanOrPayment) return;
     if (onPressEdit) {
       onPressEdit();
     } else {
@@ -107,6 +124,7 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   };
 
   const handleDeletePress = () => {
+    if (isLinkedToLoanOrPayment) return;
     if (onPressDelete) {
       onPressDelete();
     } else {
@@ -267,29 +285,35 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
       {/* Optional Slim Action Footer if explicitly requested */}
       {showActions && (
         <View style={[styles.slimFooter, { borderTopColor: colors.border }]}>
-          <View style={styles.footerActions}>
-            <EditButton
-              size={24}
-              iconSize={12}
-              onPress={handleEditPress}
-              accessibilityLabel="Edit transaction"
-            />
-            <TouchableOpacity
-              activeOpacity={0.7}
-              onPress={handleDeletePress}
-              style={[
-                styles.deleteIconBtn,
-                {
-                  backgroundColor: `${colors.alert}15`,
-                  borderColor: `${colors.alert}30`,
-                },
-              ]}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-              accessibilityLabel="Delete transaction"
-            >
-              <Ionicons name="trash-outline" size={12} color={colors.alert} />
-            </TouchableOpacity>
-          </View>
+          {isLinkedToLoanOrPayment ? (
+            <Text style={[styles.footerDetailText, { color: colors.textMuted }]}>
+              Manage this from the Borrows tab
+            </Text>
+          ) : (
+            <View style={styles.footerActions}>
+              <EditButton
+                size={24}
+                iconSize={12}
+                onPress={handleEditPress}
+                accessibilityLabel="Edit transaction"
+              />
+              <TouchableOpacity
+                activeOpacity={0.7}
+                onPress={handleDeletePress}
+                style={[
+                  styles.deleteIconBtn,
+                  {
+                    backgroundColor: `${colors.alert}15`,
+                    borderColor: `${colors.alert}30`,
+                  },
+                ]}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                accessibilityLabel="Delete transaction"
+              >
+                <Ionicons name="trash-outline" size={12} color={colors.alert} />
+              </TouchableOpacity>
+            </View>
+          )}
           <Text style={[styles.footerDetailText, { color: colors.textMuted }]}>
             Tap for full receipt & breakdown
           </Text>

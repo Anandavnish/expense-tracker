@@ -46,6 +46,8 @@ const TYPE_LABELS: Record<TransactionType, string> = {
   income: 'Income',
   borrow_given: 'Lent',
   borrow_taken: 'Borrowed',
+  loan_repayment_received: 'Repayment Received',
+  loan_repayment_sent: 'Repayment Sent',
 };
 
 const formatLocalDate = (d: Date) => {
