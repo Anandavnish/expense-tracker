@@ -41,28 +41,42 @@ export const CategoryDonutChart: React.FC<CategoryDonutChartProps> = ({
     };
   }, []);
 
-  const radius = (size - strokeWidth) / 2;
+  // Reserve padding for the expanded selected strokeWidth (+4) so edges never clip
+  const maxStrokeWidth = strokeWidth + 4;
+  const radius = (size - maxStrokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
   const center = size / 2;
 
-  // Filter to categories that actually have positive spending, preserving user-defined order
+  // Filter to categories that actually have positive spending, preserving display order
   const activeSlices = useMemo(() => {
     return data.filter((d) => d.amount > 0);
   }, [data]);
 
   // Compute strokeDasharray, strokeDashoffset, and angular coverage for each slice
+  // Uses flat ("butt") caps with a small 2° gap between slices to prevent cap overlap
   const sliceAngles = useMemo(() => {
     if (totalAmount <= 0 || activeSlices.length === 0) return [];
 
     let accumulatedFraction = 0;
+    const hasMultiple = activeSlices.length > 1;
+
     return activeSlices.map((item) => {
       const fraction = item.amount / totalAmount;
-      const strokeDasharray = `${circumference * fraction} ${circumference * (1 - fraction)}`;
-      const strokeDashoffset = -circumference * accumulatedFraction;
-
-      // Angular coverage normalized to 0 - 360deg starting from 12 o'clock (top) clockwise
       const startDegNorm = accumulatedFraction * 360;
       const endDegNorm = (accumulatedFraction + fraction) * 360;
+      const sliceDeg = endDegNorm - startDegNorm;
+
+      const gapDeg = hasMultiple ? Math.min(2, sliceDeg * 0.35) : 0;
+      const drawFraction = hasMultiple
+        ? Math.max(0.003, (sliceDeg - gapDeg) / 360)
+        : 1;
+
+      const strokeDasharray = hasMultiple
+        ? `${circumference * drawFraction} ${circumference * (1 - drawFraction)}`
+        : `${circumference} 0`;
+      const strokeDashoffset = hasMultiple
+        ? -circumference * (accumulatedFraction + gapDeg / 2 / 360)
+        : 0;
 
       accumulatedFraction += fraction;
       return {
@@ -75,6 +89,11 @@ export const CategoryDonutChart: React.FC<CategoryDonutChartProps> = ({
       };
     });
   }, [activeSlices, totalAmount, circumference]);
+
+  // Sort legend chips by highest spend so top categories are always visible
+  const legendSlices = useMemo(() => {
+    return [...sliceAngles].sort((a, b) => b.amount - a.amount);
+  }, [sliceAngles]);
 
   const selectedSlice = useMemo(() => {
     if (!selectedCategory) return null;
@@ -197,7 +216,7 @@ export const CategoryDonutChart: React.FC<CategoryDonutChartProps> = ({
                   strokeWidth={isSelected ? strokeWidth + 4 : strokeWidth}
                   strokeDasharray={slice.strokeDasharray}
                   strokeDashoffset={slice.strokeDashoffset}
-                  strokeLinecap="round"
+                  strokeLinecap="butt"
                   fill="transparent"
                   opacity={selectedCategory && !isSelected ? 0.35 : 1}
                 />
@@ -244,9 +263,9 @@ export const CategoryDonutChart: React.FC<CategoryDonutChartProps> = ({
         </View>
       </View>
 
-      {/* Interactive Legend Chips below the Donut */}
+      {/* Interactive Legend Chips below the Donut (sorted by highest spend) */}
       <View style={styles.legendContainer}>
-        {sliceAngles.slice(0, 5).map((slice) => {
+        {legendSlices.slice(0, 5).map((slice) => {
           const isSelected = selectedCategory === slice.category;
           return (
             <TouchableOpacity
@@ -275,11 +294,11 @@ export const CategoryDonutChart: React.FC<CategoryDonutChartProps> = ({
             </TouchableOpacity>
           );
         })}
-        {sliceAngles.length > 5 && (
+        {legendSlices.length > 5 && (
           <View style={styles.legendItem}>
             <View style={[styles.legendDot, { backgroundColor: colors.textMuted }]} />
             <Text style={[styles.legendText, { color: colors.textMuted }]}>
-              +{sliceAngles.length - 5} more
+              +{legendSlices.length - 5} more
             </Text>
           </View>
         )}

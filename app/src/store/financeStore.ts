@@ -15,6 +15,9 @@ import {
   Loan,
   LoanPayment,
   LoanType,
+  MonthlySnapshot,
+  MonthlySnapshotAccount,
+  MonthlySnapshotLoan,
 } from '../types/database';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { useMerchantRulesStore } from './merchantRulesStore';
@@ -46,6 +49,7 @@ export interface AccountMetadata {
   billing_cycle_day?: number | null;
   payment_due_day?: number | null;
   current_statement_billed_due?: number | null;
+  current_statement_date?: string | null;
   bank_preset?: string | null;
   card_issuer?: string | null;
   custom_icon?: string | null;
@@ -151,20 +155,12 @@ export const hydrateTransactions = (
     let friendName = tx.friend_name || null;
     let isPaidByFriend = Boolean(tx.paid_by_friend);
 
-    if (linkedLoan && linkedLoan.type === 'borrowed') {
+    if (tx.type === 'expense' && linkedLoan && linkedLoan.type === 'borrowed') {
       isPaidByFriend = true;
       if (!friendName) {
         friendName = linkedLoan.person_name.trim();
       }
-    } else if (linkedPayment) {
-      const parentLoan = loans.find((l) => l.id === linkedPayment.loan_id);
-      if (parentLoan && parentLoan.type === 'borrowed') {
-        isPaidByFriend = true;
-        if (!friendName) {
-          friendName = parentLoan.person_name.trim();
-        }
-      }
-    } else if (tx.note && /\[Paid by ([^\]]+)\]/i.test(tx.note)) {
+    } else if (tx.type === 'expense' && tx.note && /\[Paid by ([^\]]+)\]/i.test(tx.note)) {
       const match = tx.note.match(/\[Paid by ([^\]]+)\]/i);
       if (match && match[1]) {
         isPaidByFriend = true;
@@ -193,6 +189,7 @@ const persistFinanceCache = (
     borrows: Borrow[];
     loans?: Loan[];
     loanPayments?: LoanPayment[];
+    monthlySnapshots?: MonthlySnapshot[];
     budgets: Budget[];
     budgetSummaries: BudgetSummary[];
     currentUserId?: string | null;
@@ -207,6 +204,7 @@ const persistFinanceCache = (
   const filteredBorrows = state.borrows.filter((b) => b.user_id === state.currentUserId);
   const filteredLoans = (state.loans || []).filter((l) => l.user_id === state.currentUserId);
   const filteredLoanPayments = (state.loanPayments || []).filter((lp) => lp.user_id === state.currentUserId);
+  const filteredSnapshots = (state.monthlySnapshots || []).filter((ms) => ms.user_id === state.currentUserId);
   const filteredBudgets = state.budgets.filter((bg) => bg.user_id === state.currentUserId);
 
   AsyncStorage.setItem(
@@ -217,6 +215,7 @@ const persistFinanceCache = (
       borrows: filteredBorrows,
       loans: filteredLoans,
       loanPayments: filteredLoanPayments,
+      monthlySnapshots: filteredSnapshots,
       budgets: filteredBudgets,
       budgetSummaries: state.budgetSummaries,
     })
@@ -400,6 +399,76 @@ export interface CreditCardCycleDues {
   isOverdue: boolean;
 }
 
+export const getCreditCardCycleDates = (
+  bDay: number,
+  pDay: number | null | undefined,
+  refDateStr?: string
+) => {
+  let now: Date;
+  if (refDateStr && /^\d{4}-\d{2}-\d{2}$/.test(refDateStr)) {
+    const [y, m, d] = refDateStr.split('-').map(Number);
+    now = new Date(y, m - 1, d);
+  } else if (refDateStr) {
+    now = new Date(refDateStr);
+  } else {
+    now = new Date();
+  }
+
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth();
+  const currentDay = now.getDate();
+  const nowZero = new Date(currentYear, currentMonth, currentDay);
+
+  const getClampedDate = (year: number, month: number, day: number) => {
+    const maxDays = new Date(year, month + 1, 0).getDate();
+    return new Date(year, month, Math.min(day, maxDays));
+  };
+
+  const formatDateIso = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const hasValidDueDay = pDay != null && !isNaN(Number(pDay)) && Number(pDay) >= 1 && Number(pDay) <= 31;
+  const dueDayNum = hasValidDueDay ? Number(pDay) : null;
+
+  let statementDate: Date;
+  let paymentDueDate: Date;
+
+  if (currentDay >= bDay) {
+    statementDate = getClampedDate(currentYear, currentMonth, bDay);
+    if (dueDayNum !== null) {
+      const dueMonth = dueDayNum <= bDay ? currentMonth + 1 : currentMonth;
+      paymentDueDate = getClampedDate(currentYear, dueMonth, dueDayNum);
+    } else {
+      paymentDueDate = new Date(statementDate.getFullYear(), statementDate.getMonth(), statementDate.getDate() + 20);
+    }
+  } else {
+    statementDate = getClampedDate(currentYear, currentMonth - 1, bDay);
+    if (dueDayNum !== null) {
+      const dueMonth = dueDayNum <= bDay ? currentMonth : currentMonth - 1;
+      paymentDueDate = getClampedDate(currentYear, dueMonth, dueDayNum);
+    } else {
+      paymentDueDate = new Date(statementDate.getFullYear(), statementDate.getMonth(), statementDate.getDate() + 20);
+    }
+  }
+
+  const statementDateStr = formatDateIso(statementDate);
+  const paymentDueDateStr = formatDateIso(paymentDueDate);
+  const statementZero = new Date(statementDate.getFullYear(), statementDate.getMonth(), statementDate.getDate());
+  const dueZero = new Date(paymentDueDate.getFullYear(), paymentDueDate.getMonth(), paymentDueDate.getDate());
+
+  return {
+    nowZero,
+    statementDateStr,
+    paymentDueDateStr,
+    statementZero,
+    dueZero,
+  };
+};
+
 export const calculateCreditCardCycleDues = (
   card: Account,
   transactions: Transaction[],
@@ -445,54 +514,13 @@ export const calculateCreditCardCycleDues = (
     };
   }
 
-  let now: Date;
-  if (refDateStr && /^\d{4}-\d{2}-\d{2}$/.test(refDateStr)) {
-    const [y, m, d] = refDateStr.split('-').map(Number);
-    now = new Date(y, m - 1, d);
-  } else if (refDateStr) {
-    now = new Date(refDateStr);
-  } else {
-    now = new Date();
-  }
-
-  const currentYear = now.getFullYear();
-  const currentMonth = now.getMonth(); // 0-indexed (0=Jan, 9=Oct)
-  const currentDay = now.getDate();
-  const nowZero = new Date(currentYear, currentMonth, currentDay);
-
-  // Clamp day to maximum available days in month
-  const getClampedDate = (year: number, month: number, day: number) => {
-    const maxDays = new Date(year, month + 1, 0).getDate();
-    return new Date(year, month, Math.min(day, maxDays));
-  };
-
-  const formatDateIso = (d: Date) => {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
-
-  let statementDate: Date;
-  let paymentDueDate: Date;
-
-  if (currentDay >= bDay) {
-    // Current cycle statement generated on bDay of this month
-    statementDate = getClampedDate(currentYear, currentMonth, bDay);
-    const dueMonth = (pDay || 5) <= bDay ? currentMonth + 1 : currentMonth;
-    paymentDueDate = getClampedDate(currentYear, dueMonth, pDay || 5);
-  } else {
-    // Current day is before bDay, so latest statement was generated in previous month
-    statementDate = getClampedDate(currentYear, currentMonth - 1, bDay);
-    const dueMonth = (pDay || 5) <= bDay ? currentMonth : currentMonth - 1;
-    paymentDueDate = getClampedDate(currentYear, dueMonth, pDay || 5);
-  }
-
-  const statementDateStr = formatDateIso(statementDate);
-  const paymentDueDateStr = formatDateIso(paymentDueDate);
-
-  const statementZero = new Date(statementDate.getFullYear(), statementDate.getMonth(), statementDate.getDate());
-  const dueZero = new Date(paymentDueDate.getFullYear(), paymentDueDate.getMonth(), paymentDueDate.getDate());
+  const {
+    nowZero,
+    statementDateStr,
+    paymentDueDateStr,
+    statementZero,
+    dueZero,
+  } = getCreditCardCycleDates(bDay, pDay, refDateStr);
 
   // Window checks
   const isInCycleWindow = nowZero.getTime() >= statementZero.getTime() && nowZero.getTime() <= dueZero.getTime();
@@ -502,7 +530,7 @@ export const calculateCreditCardCycleDues = (
 
   // Card transactions
   const cardTx = transactions.filter((t) => t.account_id === card.id);
-  let unbilledSpend = 0;
+  let unbilledNetSpend = 0;
 
   const normalizeIso = (raw: string): string => {
     if (!raw) return '';
@@ -524,11 +552,20 @@ export const calculateCreditCardCycleDues = (
     const txDate = normalizeIso(tx.date || tx.created_at || '');
     const amt = Number(tx.amount || 0);
 
-    // Spends strictly after statementDateStr belong to running cycle (unbilled)
-    if ((tx.type === 'expense' || tx.type === 'borrow_given') && txDate > statementDateStr) {
-      unbilledSpend += amt;
+    // Transactions on or after statementDateStr belong to the current unbilled cycle.
+    // Refunds/cashback (non-bill-payment income) reduce unbilled spend first.
+    if (txDate >= statementDateStr) {
+      if (tx.type === 'expense' || tx.type === 'borrow_given' || tx.type === 'loan_repayment_sent') {
+        unbilledNetSpend += amt;
+      } else if (
+        (tx.type === 'income' || tx.type === 'loan_repayment_received') &&
+        tx.category !== 'Credit Card Payment'
+      ) {
+        unbilledNetSpend -= amt;
+      }
     }
   });
+  unbilledNetSpend = Math.max(0, unbilledNetSpend);
 
   // Capped Billed Amount determination & split calculation
   let billedDues: number;
@@ -538,22 +575,27 @@ export const calculateCreditCardCycleDues = (
     card.current_statement_billed_due !== undefined && card.current_statement_billed_due !== null
       ? card.current_statement_billed_due
       : meta?.current_statement_billed_due;
+  const snapCycleDate = card.current_statement_date ?? meta?.current_statement_date;
 
-  if (rawBilledSnap !== undefined && rawBilledSnap !== null && !isNaN(Number(rawBilledSnap))) {
-    // Explicit statement snapshot calibrated by user (capped 1st amount)
+  // Manual billed due override applies only to the cycle it was set for;
+  // once a new billing date arrives, it auto-expires and rolls over to transaction-based calculation.
+  if (
+    rawBilledSnap !== undefined &&
+    rawBilledSnap !== null &&
+    !isNaN(Number(rawBilledSnap)) &&
+    snapCycleDate === statementDateStr
+  ) {
     billedDues = Math.min(totalDues, Math.max(0, Number(rawBilledSnap)));
     unbilledDues = Math.max(0, totalDues - billedDues);
   } else {
-    // Automatic calibration: unbilledSpend is running cycle spend strictly after statement date.
-    // Billed due is capped at (totalDues - unbilledSpend), and all remaining debt belongs to unbilled.
-    billedDues = Math.max(0, totalDues - unbilledSpend);
+    billedDues = Math.max(0, totalDues - unbilledNetSpend);
     unbilledDues = Math.max(0, totalDues - billedDues);
   }
 
   // Active Split Condition:
-  // Strictly active between Billing Date and Due Date (isInCycleWindow) when there is debt.
-  // Once Due Date passes, amounts merge into a single total due (flagged as overdue if billed debt remains).
-  const isSplitActive = isInCycleWindow && totalDues > 0;
+  // Strictly active between Billing Date and Due Date (isInCycleWindow) while billedDues > 0.
+  // Collapses back to a single total amount when paid off early (billedDues === 0) or once Due Date passes.
+  const isSplitActive = isInCycleWindow && billedDues > 0 && totalDues > 0;
   const isOverdue = isPastDueDate && billedDues > 0;
 
   return {
@@ -836,6 +878,7 @@ interface FinanceState {
   borrows: Borrow[];
   loans: Loan[];
   loanPayments: LoanPayment[];
+  monthlySnapshots: MonthlySnapshot[];
   budgets: Budget[];
   budgetSummaries: BudgetSummary[];
   selectedMonth: string; // 'YYYY-MM'
@@ -866,6 +909,7 @@ interface FinanceState {
     newCategory: string
   ) => Promise<{ success: boolean; error?: string }>;
   reorderCategories: (categories: string[]) => void;
+  resetCategoriesToDefault: () => void;
   removeCategory: (
     category: string
   ) => Promise<{ success: boolean; error?: string }>;
@@ -1027,6 +1071,7 @@ interface FinanceState {
   lockMonth: (month: string) => void;
   isMonthLocked: (month: string) => boolean;
   getUnlockRemainingSeconds: (month: string) => number;
+  ensureMonthlySnapshot: (month: string) => Promise<MonthlySnapshot | null>;
 }
 
 export interface MonthLockStatus {
@@ -1092,6 +1137,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   borrows: [],
   loans: [],
   loanPayments: [],
+  monthlySnapshots: [],
   budgets: [],
   budgetSummaries: [],
   selectedMonth: getCurrentMonthString(), // 'YYYY-MM'
@@ -1124,6 +1170,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       delete next[month];
       return { unlockedMonths: next };
     });
+    // Refresh the frozen snapshot immediately after locking a past month
+    get().ensureMonthlySnapshot(month).catch(() => {});
   },
 
   isMonthLocked: (month: string) => {
@@ -1285,6 +1333,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
             payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
             current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
             bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
             card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
             custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
@@ -1307,6 +1356,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const loanPayments = ((parsed.loanPayments || []) as LoanPayment[]).filter(
           (lp) => lp.user_id === effectiveUserId
         );
+        const monthlySnapshots = ((parsed.monthlySnapshots || []) as MonthlySnapshot[]).filter(
+          (ms) => ms.user_id === effectiveUserId
+        );
         const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
         const budgets = ((parsed.budgets || []) as Budget[]).filter(
           (bg) => bg.user_id === effectiveUserId
@@ -1326,6 +1378,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           borrows,
           loans,
           loanPayments,
+          monthlySnapshots,
           budgets,
           budgetSummaries: parsed.budgetSummaries || [],
           categories,
@@ -1505,6 +1558,15 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     persistFinanceCache(get());
   },
 
+  resetCategoriesToDefault: () => {
+    const defaults = [...DEFAULT_STUDENT_CATEGORIES];
+    set({ categories: defaults });
+    const userId = get().currentUserId;
+    AsyncStorage.removeItem(getCategoriesKey(userId)).catch(() => {});
+    AsyncStorage.removeItem(getDeletedCategoriesKey(userId)).catch(() => {});
+    persistFinanceCache(get());
+  },
+
   removeCategory: async (category: string) => {
     const cleanTarget = category.trim();
     if (!cleanTarget) return { success: false, error: 'Category name is required' };
@@ -1654,6 +1716,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         paymentsRes,
         budgetsRes,
         summaryRes,
+        snapshotsRes,
         cachedOrder,
         cachedCats,
         cachedDeleted,
@@ -1697,6 +1760,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           .select('*')
           .eq('user_id', userId)
           .eq('month', month),
+        supabase
+          .from('monthly_snapshots')
+          .select('*')
+          .eq('user_id', userId)
+          .order('month', { ascending: false }),
         AsyncStorage.getItem(getAccountOrderKey(userId)),
         AsyncStorage.getItem(getCategoriesKey(userId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(userId)),
@@ -1739,6 +1807,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
           payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
           current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
           bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
           card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
           custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
@@ -1808,12 +1877,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         }
       }
 
+      const monthlySnapshots =
+        !snapshotsRes.error && snapshotsRes.data
+          ? (snapshotsRes.data as MonthlySnapshot[])
+          : get().monthlySnapshots || [];
+
       set({
         accounts,
         transactions,
         borrows,
         loans,
         loanPayments,
+        monthlySnapshots,
         budgets,
         budgetSummaries,
         categories,
@@ -1829,7 +1904,16 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       AsyncStorage.setItem(
         getStorageKey(userId),
-        JSON.stringify({ accounts, transactions, borrows, loans, loanPayments, budgets, budgetSummaries })
+        JSON.stringify({
+          accounts,
+          transactions,
+          borrows,
+          loans,
+          loanPayments,
+          monthlySnapshots,
+          budgets,
+          budgetSummaries,
+        })
       ).catch(() => {});
 
       // Dev-only audit comparing legacy borrows vs new loans (runs under __DEV__ only, zero writes)
@@ -1926,6 +2010,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                         meta.current_statement_billed_due ??
                         updatedAcc.current_statement_billed_due ??
                         null,
+                      current_statement_date:
+                        existingAcc?.current_statement_date ??
+                        a.current_statement_date ??
+                        meta.current_statement_date ??
+                        updatedAcc.current_statement_date ??
+                        null,
                       bank_preset:
                         existingAcc?.bank_preset ??
                         a.bank_preset ??
@@ -1970,6 +2060,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                           payment_due_day: a.payment_due_day ?? freshAccMeta.payment_due_day ?? null,
                           current_statement_billed_due:
                             a.current_statement_billed_due ?? freshAccMeta.current_statement_billed_due ?? null,
+                          current_statement_date:
+                            a.current_statement_date ?? freshAccMeta.current_statement_date ?? null,
                           bank_preset: a.bank_preset ?? freshAccMeta.bank_preset ?? null,
                           card_issuer: a.card_issuer ?? freshAccMeta.card_issuer ?? null,
                           custom_icon: a.custom_icon ?? freshAccMeta.custom_icon ?? null,
@@ -2166,13 +2258,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           delta = -Number(txData.amount);
         }
         let nextBilled = acc.current_statement_billed_due ?? meta?.current_statement_billed_due ?? null;
+        let nextStatementDate = acc.current_statement_date ?? meta?.current_statement_date ?? null;
+        const bDay = acc.billing_cycle_day ?? meta?.billing_cycle_day;
+        const pDay = acc.payment_due_day ?? meta?.payment_due_day;
+        const currentStatementDate = bDay ? getCreditCardCycleDates(Number(bDay), pDay).statementDateStr : null;
         if (
           acc.type === 'credit_card' &&
-          (txData.type === 'income' || txData.type === 'borrow_taken') &&
-          nextBilled != null
+          txData.type === 'income' &&
+          txData.category === 'Credit Card Payment' &&
+          nextBilled != null &&
+          currentStatementDate &&
+          nextStatementDate === currentStatementDate
         ) {
           nextBilled = Math.max(0, Number(nextBilled) - Number(txData.amount));
-          saveAccountMetadata(acc.user_id, acc.id, { current_statement_billed_due: nextBilled });
+          saveAccountMetadata(acc.user_id, acc.id, {
+            current_statement_billed_due: nextBilled,
+            current_statement_date: nextStatementDate,
+          });
         }
         return {
           ...acc,
@@ -2184,6 +2286,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           custom_color: acc.custom_color ?? meta?.custom_color ?? null,
           current_balance: Number(acc.current_balance) + delta,
           current_statement_billed_due: nextBilled,
+          current_statement_date: nextStatementDate,
         };
       }
       if (meta) {
@@ -2192,6 +2295,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
           payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
           current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
           bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
           card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
           custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
@@ -3590,18 +3694,29 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   },
 
   addPaidByFriendExpenseOptimistic: async (params) => {
+    const txMonth = (params.date || '').slice(0, 7);
+    if (txMonth && get().isMonthLocked(txMonth)) {
+      const lockStatus = getMonthLockStatus(txMonth);
+      const errMsg = lockStatus.isFullyClosed
+        ? `${txMonth} is permanently closed. Past months cannot be modified.`
+        : `${txMonth} is locked. Unlock it with your password before adding entries.`;
+      set({ inlineError: errMsg });
+      return { success: false, error: errMsg };
+    }
+
     const prevTransactions = [...get().transactions];
-    const prevBorrows = [...get().borrows];
+    const prevLoans = [...get().loans];
     const prevSummaries = [...get().budgetSummaries];
 
     const tempTxId = `temp_tx_${Date.now()}`;
-    const tempBorrowId = `temp_borrow_${Date.now()}`;
+    const tempLoanId = `temp_loan_${Date.now()}`;
     const cleanFriendName = params.friend_name.trim();
+    const nowIso = new Date().toISOString();
 
     const optimisticTx: Transaction = {
       id: tempTxId,
       user_id: params.user_id,
-      account_id: params.account_id || null,
+      account_id: null,
       type: 'expense',
       amount: Number(params.amount),
       category: params.category,
@@ -3610,20 +3725,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       source: 'manual',
       paid_by_friend: true,
       friend_name: cleanFriendName,
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     };
 
-    const optimisticBorrow: Borrow = {
-      id: tempBorrowId,
+    const optimisticLoan: Loan = {
+      id: tempLoanId,
       user_id: params.user_id,
-      person_name: `[BORROWED] ${cleanFriendName}`,
-      amount: Number(params.amount),
-      status: 'pending',
+      person_name: cleanFriendName,
       type: 'borrowed',
-      linked_transaction_id: tempTxId,
+      principal: Number(params.amount),
       date: params.date,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
+      due_date: null,
+      linked_transaction_id: tempTxId,
+      created_at: nowIso,
+      updated_at: nowIso,
     };
 
     // Update budget summaries for this expense
@@ -3646,7 +3761,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     set({
       transactions: [optimisticTx, ...prevTransactions],
-      borrows: [optimisticBorrow, ...prevBorrows],
+      loans: [optimisticLoan, ...prevLoans],
       budgetSummaries: updatedSummaries,
       inlineError: null,
     });
@@ -3657,12 +3772,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
-      // 1. Insert transaction into Supabase without non-schema columns (paid_by_friend, friend_name)
+      // 1. Insert expense transaction into Supabase (account_id: null so no user account is debited)
       const { data: txData, error: txError } = await supabase
         .from('transactions')
         .insert({
           user_id: params.user_id,
-          account_id: params.account_id || null,
+          account_id: null,
           type: 'expense',
           amount: params.amount,
           category: params.category,
@@ -3680,30 +3795,27 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         friend_name: cleanFriendName,
       };
 
-      // 2. Insert borrow linked to real transaction
-      const { data: borrowData, error: borrowError } = await supabase
-        .from('borrows')
+      // 2. Insert borrowed loan row linked to the expense transaction
+      const { data: loanData, error: loanError } = await supabase
+        .from('loans')
         .insert({
           user_id: params.user_id,
-          person_name: `[BORROWED] ${cleanFriendName}`,
-          amount: params.amount,
-          status: 'pending',
+          person_name: cleanFriendName,
           type: 'borrowed',
-          linked_transaction_id: realTx.id,
+          principal: params.amount,
           date: params.date,
+          due_date: null,
+          linked_transaction_id: realTx.id,
         })
         .select()
         .single();
 
-      if (borrowError) throw borrowError;
-      const realBorrow = {
-        ...(borrowData as Borrow),
-        type: 'borrowed' as const,
-      };
+      if (loanError) throw loanError;
+      const realLoan = loanData as Loan;
 
       set((state) => ({
         transactions: state.transactions.map((t) => (t.id === tempTxId ? realTx : t)),
-        borrows: state.borrows.map((b) => (b.id === tempBorrowId ? realBorrow : b)),
+        loans: state.loans.map((l) => (l.id === tempLoanId ? realLoan : l)),
       }));
       persistFinanceCache(get());
 
@@ -3711,7 +3823,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     } catch (err: any) {
       set({
         transactions: prevTransactions,
-        borrows: prevBorrows,
+        loans: prevLoans,
         budgetSummaries: prevSummaries,
         inlineError: `Could not save friend-paid expense: ${err.message || 'Network error'}. Changes rolled back.`,
       });
@@ -3928,10 +4040,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     });
     persistFinanceCache(get());
 
+    const createBilledDue = (accData as any).current_statement_billed_due;
+    const createStatementDate =
+      createBilledDue != null && accData.billing_cycle_day
+        ? getCreditCardCycleDates(Number(accData.billing_cycle_day), accData.payment_due_day).statementDateStr
+        : null;
+    if (createStatementDate) {
+      optimisticAcc.current_statement_date = createStatementDate;
+    }
+
     const meta: AccountMetadata = {
       billing_cycle_day: accData.billing_cycle_day,
       payment_due_day: accData.payment_due_day,
-      current_statement_billed_due: (accData as any).current_statement_billed_due,
+      current_statement_billed_due: createBilledDue,
+      current_statement_date: createStatementDate,
       bank_preset: accData.bank_preset,
       card_issuer: accData.card_issuer,
       custom_icon: accData.custom_icon,
@@ -3987,23 +4109,38 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
   updateAccountOptimistic: async (accountId, updates) => {
     const prevAccounts = [...get().accounts];
+    const targetAcc = prevAccounts.find((a) => a.id === accountId);
+    const enrichedUpdates: Partial<Account> = { ...updates };
+
+    if ('current_statement_billed_due' in updates) {
+      if (updates.current_statement_billed_due != null) {
+        const effBDay = updates.billing_cycle_day ?? targetAcc?.billing_cycle_day;
+        const effPDay = updates.payment_due_day ?? targetAcc?.payment_due_day;
+        enrichedUpdates.current_statement_date = effBDay
+          ? getCreditCardCycleDates(Number(effBDay), effPDay).statementDateStr
+          : null;
+      } else {
+        enrichedUpdates.current_statement_date = null;
+      }
+    }
+
     set({
       accounts: deduplicateAccounts(
-        prevAccounts.map((a) => (a.id === accountId ? { ...a, ...updates } : a))
+        prevAccounts.map((a) => (a.id === accountId ? { ...a, ...enrichedUpdates } : a))
       ),
       inlineError: null,
     });
     persistFinanceCache(get());
 
-    const targetAcc = prevAccounts.find((a) => a.id === accountId);
     const metaUpdates: AccountMetadata = {};
-    if ('billing_cycle_day' in updates) metaUpdates.billing_cycle_day = updates.billing_cycle_day;
-    if ('payment_due_day' in updates) metaUpdates.payment_due_day = updates.payment_due_day;
-    if ('current_statement_billed_due' in updates) metaUpdates.current_statement_billed_due = updates.current_statement_billed_due;
-    if ('bank_preset' in updates) metaUpdates.bank_preset = updates.bank_preset;
-    if ('card_issuer' in updates) metaUpdates.card_issuer = updates.card_issuer;
-    if ('custom_icon' in updates) metaUpdates.custom_icon = updates.custom_icon;
-    if ('custom_color' in updates) metaUpdates.custom_color = updates.custom_color;
+    if ('billing_cycle_day' in enrichedUpdates) metaUpdates.billing_cycle_day = enrichedUpdates.billing_cycle_day;
+    if ('payment_due_day' in enrichedUpdates) metaUpdates.payment_due_day = enrichedUpdates.payment_due_day;
+    if ('current_statement_billed_due' in enrichedUpdates) metaUpdates.current_statement_billed_due = enrichedUpdates.current_statement_billed_due;
+    if ('current_statement_date' in enrichedUpdates) metaUpdates.current_statement_date = enrichedUpdates.current_statement_date;
+    if ('bank_preset' in enrichedUpdates) metaUpdates.bank_preset = enrichedUpdates.bank_preset;
+    if ('card_issuer' in enrichedUpdates) metaUpdates.card_issuer = enrichedUpdates.card_issuer;
+    if ('custom_icon' in enrichedUpdates) metaUpdates.custom_icon = enrichedUpdates.custom_icon;
+    if ('custom_color' in enrichedUpdates) metaUpdates.custom_color = enrichedUpdates.custom_color;
 
     if (Object.keys(metaUpdates).length > 0) {
       saveAccountMetadata(targetAcc?.user_id || get().currentUserId, accountId, metaUpdates);
@@ -4149,12 +4286,22 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       created_at: new Date().toISOString(),
     };
 
+    const cardMeta = inMemoryAccountMetadata[creditCardId];
+    const cardBDay = card.billing_cycle_day ?? cardMeta?.billing_cycle_day;
+    const cardPDay = card.payment_due_day ?? cardMeta?.payment_due_day;
+    const currentCycleDate = cardBDay ? getCreditCardCycleDates(Number(cardBDay), cardPDay).statementDateStr : null;
+    const cardSnapDate = card.current_statement_date ?? cardMeta?.current_statement_date ?? null;
+    const hasActiveManualSnap =
+      card.current_statement_billed_due != null &&
+      currentCycleDate != null &&
+      cardSnapDate === currentCycleDate;
+
     const updatedAccounts = prevAccounts.map((a) => {
       if (a.id === fromAccountId) {
         return { ...a, current_balance: Number(a.current_balance) - paymentAmount };
       }
       if (a.id === creditCardId) {
-        const nextBilled = a.current_statement_billed_due != null
+        const nextBilled = hasActiveManualSnap
           ? Math.max(0, Number(a.current_statement_billed_due) - paymentAmount)
           : a.current_statement_billed_due;
         return {
@@ -4166,9 +4313,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return a;
     });
 
-    if (card.current_statement_billed_due != null) {
+    if (hasActiveManualSnap) {
       saveAccountMetadata(userId, creditCardId, {
         current_statement_billed_due: Math.max(0, Number(card.current_statement_billed_due) - paymentAmount),
+        current_statement_date: currentCycleDate,
       });
     }
 
@@ -4420,6 +4568,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                 billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
                 payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
                 current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
                 bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
                 card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
                 custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
@@ -4458,6 +4607,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const loanMonth = dateStr.slice(0, 7);
+    if (loanMonth && get().isMonthLocked(loanMonth)) {
+      const lockStatus = getMonthLockStatus(loanMonth);
+      return {
+        success: false,
+        error: lockStatus.isFullyClosed
+          ? `${loanMonth} is permanently closed. Loans cannot be added to closed months.`
+          : `${loanMonth} is locked. Unlock it with your password before adding loans.`,
+      };
+    }
+
     const dueDateStr = params.due_date ? params.due_date.trim().slice(0, 10) : null;
     const roundedPrincipal = Number(params.principal.toFixed(2));
 
@@ -4495,6 +4655,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const settleMonth = dateStr.slice(0, 7);
+    if (settleMonth && get().isMonthLocked(settleMonth)) {
+      const lockStatus = getMonthLockStatus(settleMonth);
+      return {
+        success: false,
+        error: lockStatus.isFullyClosed
+          ? `${settleMonth} is permanently closed. Repayments cannot be backdated to closed months.`
+          : `${settleMonth} is locked. Unlock it with your password before backdating repayments.`,
+      };
+    }
+
     const roundedAmount = Number(params.amount.toFixed(2));
 
     try {
@@ -4529,7 +4700,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: false, error: 'User is not authenticated' };
     }
 
+    const existingLoan = get().loans.find((l) => l.id === params.loan_id);
+    const oldMonth = existingLoan ? (existingLoan.date || existingLoan.created_at || '').slice(0, 7) : '';
     const dateStr = params.date ? params.date.trim().slice(0, 10) : formatLocalDate(new Date());
+    const newMonth = dateStr.slice(0, 7);
+
+    for (const m of [oldMonth, newMonth]) {
+      if (m && get().isMonthLocked(m)) {
+        const lockStatus = getMonthLockStatus(m);
+        return {
+          success: false,
+          error: lockStatus.isFullyClosed
+            ? `${m} is permanently closed. Loans in closed months cannot be edited.`
+            : `${m} is locked. Unlock it with your password before editing this loan.`,
+        };
+      }
+    }
+
     const dueDateStr = params.due_date ? params.due_date.trim().slice(0, 10) : null;
     const roundedPrincipal = Number(params.principal.toFixed(2));
 
@@ -4559,6 +4746,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: false, error: 'User is not authenticated' };
     }
 
+    const existingLoan = get().loans.find((l) => l.id === loan_id);
+    const loanMonth = existingLoan ? (existingLoan.date || existingLoan.created_at || '').slice(0, 7) : '';
+    if (loanMonth && get().isMonthLocked(loanMonth)) {
+      const lockStatus = getMonthLockStatus(loanMonth);
+      return {
+        success: false,
+        error: lockStatus.isFullyClosed
+          ? `${loanMonth} is permanently closed. Loans in closed months cannot be deleted.`
+          : `${loanMonth} is locked. Unlock it with your password before deleting this loan.`,
+      };
+    }
+
     try {
       const { error } = await supabase.rpc('delete_loan', {
         p_loan_id: loan_id,
@@ -4575,6 +4774,141 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
   },
 
+  ensureMonthlySnapshot: async (month: string) => {
+    const uid = get().currentUserId;
+    if (!uid) return null;
+
+    const currentMonth = getCurrentMonthString();
+    if (month >= currentMonth) return null;
+
+    const lockStatus = getMonthLockStatus(month);
+    const existing = get().monthlySnapshots.find((s) => s.month === month);
+
+    // Never overwrite a finalized snapshot or a locked snapshot unless it needs finalization
+    if (existing?.is_finalized) {
+      return existing;
+    }
+    if (existing && get().isMonthLocked(month) && !lockStatus.isFullyClosed) {
+      return existing;
+    }
+
+    const { accounts, transactions, loans, loanPayments } = get();
+    const historicalAccounts = getHistoricalAccountBalances(accounts, transactions, month);
+    const activeLoans = getHistoricalBorrows([], transactions, month, loans, loanPayments);
+
+    const liquidTotal = historicalAccounts
+      .filter((a) => a.type === 'bank' || a.type === 'cash')
+      .reduce((sum, a) => sum + Number(a.current_balance || 0), 0);
+
+    const totalCreditDebt = historicalAccounts
+      .filter((a) => a.type === 'credit_card')
+      .reduce((sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))), 0);
+
+    let lentPaise = 0;
+    let borrowedPaise = 0;
+    const loansSnapshot: MonthlySnapshotLoan[] = activeLoans.map((l) => {
+      const amt = Number(l.amount || 0);
+      if (l.type === 'borrowed') {
+        borrowedPaise += toPaise(amt);
+      } else {
+        lentPaise += toPaise(amt);
+      }
+      return {
+        id: l.id,
+        person_name: l.person_name,
+        type: l.type === 'borrowed' ? 'borrowed' : 'lent',
+        amount: amt,
+        date: l.date,
+        linked_transaction_id: l.linked_transaction_id,
+      };
+    });
+
+    const totalLent = fromPaise(lentPaise);
+    const totalBorrowed = fromPaise(borrowedPaise);
+    const netWorth = liquidTotal + totalLent - totalBorrowed - totalCreditDebt;
+
+    const monthTxs = transactions.filter((t) => (t.date || '').startsWith(month));
+    const totalIncome = monthTxs
+      .filter((t) => t.type === 'income')
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+    const totalExpense = monthTxs
+      .filter((t) => t.type === 'expense' && t.category !== 'Credit Card Payment')
+      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
+
+    const accountsSnapshot: MonthlySnapshotAccount[] = historicalAccounts.map((a) => ({
+      id: a.id,
+      name: a.name,
+      type: a.type,
+      current_balance: Number(a.current_balance || 0),
+      credit_limit: a.credit_limit ?? null,
+    }));
+
+    const snapshot: MonthlySnapshot = {
+      id: existing?.id,
+      user_id: uid,
+      month,
+      net_worth: Number(netWorth.toFixed(2)),
+      liquid_total: Number(liquidTotal.toFixed(2)),
+      total_lent: Number(totalLent.toFixed(2)),
+      total_borrowed: Number(totalBorrowed.toFixed(2)),
+      total_credit_debt: Number(totalCreditDebt.toFixed(2)),
+      total_income: Number(totalIncome.toFixed(2)),
+      total_expense: Number(totalExpense.toFixed(2)),
+      accounts_snapshot: accountsSnapshot,
+      loans_snapshot: loansSnapshot,
+      is_finalized: lockStatus.isFullyClosed,
+      updated_at: new Date().toISOString(),
+    };
+
+    const nextSnapshots = existing
+      ? get().monthlySnapshots.map((s) => (s.month === month ? snapshot : s))
+      : [snapshot, ...get().monthlySnapshots];
+
+    set({ monthlySnapshots: nextSnapshots });
+    persistFinanceCache(get());
+
+    if (!isGuestUser(uid)) {
+      try {
+        const { data, error } = await supabase
+          .from('monthly_snapshots')
+          .upsert(
+            {
+              user_id: uid,
+              month: snapshot.month,
+              net_worth: snapshot.net_worth,
+              liquid_total: snapshot.liquid_total,
+              total_lent: snapshot.total_lent,
+              total_borrowed: snapshot.total_borrowed,
+              total_credit_debt: snapshot.total_credit_debt,
+              total_income: snapshot.total_income,
+              total_expense: snapshot.total_expense,
+              accounts_snapshot: snapshot.accounts_snapshot,
+              loans_snapshot: snapshot.loans_snapshot,
+              is_finalized: snapshot.is_finalized,
+            },
+            { onConflict: 'user_id,month' }
+          )
+          .select()
+          .single();
+
+        if (!error && data) {
+          const saved = data as MonthlySnapshot;
+          set((state) => ({
+            monthlySnapshots: state.monthlySnapshots.map((s) =>
+              s.month === month ? saved : s
+            ),
+          }));
+          persistFinanceCache(get());
+          return saved;
+        }
+      } catch {
+        // Non-blocking: local snapshot remains cached even if offline or migration pending
+      }
+    }
+
+    return snapshot;
+  },
+
   clearAllLocalData: async () => {
     const uid = get().currentUserId;
     set({
@@ -4583,6 +4917,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       borrows: [],
       loans: [],
       loanPayments: [],
+      monthlySnapshots: [],
       budgets: [],
       budgetSummaries: [],
       lastSyncedAt: null,

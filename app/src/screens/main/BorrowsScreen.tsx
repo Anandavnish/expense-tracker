@@ -33,10 +33,10 @@ import { buildPersonLedgersFromLoans } from '../../utils/loans';
 export const BorrowsScreen = () => {
   const insets = useSafeAreaInsets();
   const navigation = useNavigation<any>();
-  const scrollRef = useRef<ScrollView>(null);
-  const addModalScrollRef = useRef<ScrollView>(null);
-  const settleModalScrollRef = useRef<ScrollView>(null);
-  const editModalScrollRef = useRef<ScrollView>(null);
+  const scrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const addModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const settleModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const editModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const isSubmittingAddRef = useRef(false);
   const isSubmittingSettleRef = useRef(false);
@@ -53,6 +53,7 @@ export const BorrowsScreen = () => {
     settlePersonLoans,
     updateLoan,
     deleteLoan,
+    updateTransactionOptimistic,
     deleteTransactionOptimistic,
     inlineError,
     setInlineError,
@@ -60,7 +61,8 @@ export const BorrowsScreen = () => {
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
-  const [filter, setFilter] = useState<'all' | 'pending' | 'settled' | 'lent' | 'borrowed'>('all');
+  const [showSearch, setShowSearch] = useState(false);
+  const [filter, setFilter] = useState<'all' | 'pending' | 'settled'>('pending');
 
   // Expanded state for person ledgers
   const [expandedPersons, setExpandedPersons] = useState<Record<string, boolean>>({});
@@ -100,6 +102,7 @@ export const BorrowsScreen = () => {
   const [settleDirection, setSettleDirection] = useState<'received' | 'paid'>('received');
   const [settleMode, setSettleMode] = useState<'with_account' | 'without_account'>('with_account');
   const [settleAccountId, setSettleAccountId] = useState<string>('');
+  const [settleOriginalAccountId, setSettleOriginalAccountId] = useState<string | null>(null);
   const [settleDate, setSettleDate] = useState(() => new Date().toISOString().substring(0, 10));
   const [showSettleDatePicker, setShowSettleDatePicker] = useState(false);
   const [settleNote, setSettleNote] = useState('');
@@ -159,8 +162,6 @@ export const BorrowsScreen = () => {
     return personLedgers.filter((p) => {
       if (filter === 'pending' && p.status !== 'pending') return false;
       if (filter === 'settled' && p.status !== 'settled') return false;
-      if (filter === 'lent' && p.netBalance <= 0) return false;
-      if (filter === 'borrowed' && p.netBalance >= 0) return false;
 
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase().trim();
@@ -342,7 +343,21 @@ export const BorrowsScreen = () => {
     setShowSettleDatePicker(false);
     setSettleNote('');
 
-    const defaultAcc = eligibleAccounts.find((a) => a.type === 'bank') || eligibleAccounts[0];
+    const targetType = isReceiving ? 'lent' : 'borrowed';
+    const originalEntryWithAccount = person.entries.find(
+      (e) =>
+        e.type === targetType &&
+        e.status === 'pending' &&
+        e.accountId &&
+        eligibleAccounts.some((a) => a.id === e.accountId)
+    );
+    const originalAccId = originalEntryWithAccount?.accountId || null;
+    setSettleOriginalAccountId(originalAccId);
+
+    const defaultAcc =
+      (originalAccId ? eligibleAccounts.find((a) => a.id === originalAccId) : null) ||
+      eligibleAccounts.find((a) => a.type === 'bank') ||
+      eligibleAccounts[0];
     if (defaultAcc) {
       setSettleAccountId(defaultAcc.id);
     }
@@ -452,6 +467,12 @@ export const BorrowsScreen = () => {
       });
 
       if (res.success) {
+        if (editLoanItem.linked_transaction_id) {
+          await updateTransactionOptimistic(editLoanItem.linked_transaction_id, {
+            amount: roundedAmount,
+            date: dateStr,
+          });
+        }
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
         setEditLoanItem(null);
       } else {
@@ -507,21 +528,50 @@ export const BorrowsScreen = () => {
             </TouchableOpacity>
           )}
           <View style={dynamicStyles.headerTitleCol}>
-            <Text style={dynamicStyles.appTitle}>BORROWS & LENDING</Text>
+            <Text style={dynamicStyles.appTitle}>Debts & Borrows</Text>
             <Text style={dynamicStyles.subtitle} numberOfLines={1}>
-              Unified contact ledgers & auto-netting
+              {netPending === 0
+                ? 'All settled'
+                : `Net: ${netPending > 0 ? '+' : '−'}₹${Math.abs(netPending).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`}
             </Text>
           </View>
         </View>
 
-        <TouchableOpacity
-          onPress={() => handleOpenAddModal('lent')}
-          style={dynamicStyles.headerAddBtn}
-          activeOpacity={0.8}
-        >
-          <Ionicons name="add" size={16} color={colors.textInverse} style={{ marginRight: 4 }} />
-          <Text style={dynamicStyles.headerAddBtnText}>Add Entry</Text>
-        </TouchableOpacity>
+        <View style={dynamicStyles.headerActions}>
+          <TouchableOpacity
+            onPress={() => {
+              Haptics.selectionAsync().catch(() => {});
+              setShowSearch((prev) => {
+                if (prev) setSearchQuery('');
+                return !prev;
+              });
+            }}
+            style={[
+              dynamicStyles.headerIconBtn,
+              (showSearch || searchQuery.length > 0) && {
+                borderColor: accent.hex,
+                backgroundColor: `${accent.hex}18`,
+              },
+            ]}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            activeOpacity={0.7}
+          >
+            <Ionicons
+              name={showSearch ? 'close' : 'search-outline'}
+              size={17}
+              color={showSearch || searchQuery.length > 0 ? accent.hex : colors.textSecondary}
+            />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={() => handleOpenAddModal('lent')}
+            style={dynamicStyles.headerAddBtn}
+            activeOpacity={0.8}
+          >
+            <Ionicons name="add" size={16} color={colors.textInverse} style={{ marginRight: 3 }} />
+            <Text style={dynamicStyles.headerAddBtnText}>Add</Text>
+          </TouchableOpacity>
+        </View>
       </View>
 
       <InlineError message={inlineError} onDismiss={() => setInlineError(null)} />
@@ -535,103 +585,64 @@ export const BorrowsScreen = () => {
         extraScrollHeight={60}
         showsVerticalScrollIndicator={false}
       >
-        {/* 2. Executive Summary Metrics Cards */}
+        {/* 2. Compact 2-Column Summary */}
         <View style={dynamicStyles.summaryRow}>
-          {/* Lent Out / Owed to You */}
-          <View style={[dynamicStyles.summaryCard, { borderLeftColor: colors.lent }]}>
+          <View style={[dynamicStyles.summaryCard, { borderColor: `${colors.lent}33`, backgroundColor: `${colors.lent}0D` }]}>
             <View style={dynamicStyles.summaryCardTop}>
-              <Text style={dynamicStyles.summaryLabel}>OWED TO YOU (+)</Text>
-              <View style={[dynamicStyles.iconBadge, { backgroundColor: colors.lentMuted }]}>
-                <Ionicons name="arrow-up-circle" size={14} color={colors.lent} />
-              </View>
+              <Ionicons name="arrow-up-circle" size={14} color={colors.lent} />
+              <Text style={[dynamicStyles.summaryLabel, { color: colors.lent }]}>TO RECEIVE</Text>
             </View>
             <Text style={[dynamicStyles.summaryAmount, TYPOGRAPHY.tabularText, { color: colors.lent }]}>
-              ₹{totalPendingLent.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+              +₹{totalPendingLent.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
             </Text>
           </View>
 
-          {/* Borrowed / You Owe */}
-          <View style={[dynamicStyles.summaryCard, { borderLeftColor: colors.borrowed }]}>
+          <View style={[dynamicStyles.summaryCard, { borderColor: `${colors.borrowed}33`, backgroundColor: `${colors.borrowed}0D` }]}>
             <View style={dynamicStyles.summaryCardTop}>
-              <Text style={dynamicStyles.summaryLabel}>YOU OWE (−)</Text>
-              <View style={[dynamicStyles.iconBadge, { backgroundColor: colors.borrowedMuted }]}>
-                <Ionicons name="arrow-down-circle" size={14} color={colors.borrowed} />
-              </View>
+              <Ionicons name="arrow-down-circle" size={14} color={colors.borrowed} />
+              <Text style={[dynamicStyles.summaryLabel, { color: colors.borrowed }]}>TO PAY</Text>
             </View>
             <Text style={[dynamicStyles.summaryAmount, TYPOGRAPHY.tabularText, { color: colors.borrowed }]}>
-              ₹{totalPendingBorrowed.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-            </Text>
-          </View>
-
-          {/* Net Pending Position */}
-          <View
-            style={[
-              dynamicStyles.summaryCard,
-              { borderLeftColor: netPending >= 0 ? accent.hex : colors.alert },
-            ]}
-          >
-            <View style={dynamicStyles.summaryCardTop}>
-              <Text style={dynamicStyles.summaryLabel}>NET POSITION</Text>
-              <View
-                style={[
-                  dynamicStyles.iconBadge,
-                  { backgroundColor: `${netPending >= 0 ? accent.hex : colors.alert}1A` },
-                ]}
-              >
-                <Ionicons
-                  name={netPending >= 0 ? 'shield-checkmark' : 'alert-circle'}
-                  size={14}
-                  color={netPending >= 0 ? accent.hex : colors.alert}
-                />
-              </View>
-            </View>
-            <Text
-              style={[
-                dynamicStyles.summaryAmount,
-                TYPOGRAPHY.tabularText,
-                { color: netPending >= 0 ? accent.hex : colors.alert },
-              ]}
-            >
-              {netPending < 0 ? '−' : netPending > 0 ? '+' : ''}₹
-              {Math.abs(netPending).toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+              −₹{totalPendingBorrowed.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
             </Text>
           </View>
         </View>
 
-        {/* 3. Search & Filter Bar */}
+        {/* 3. Collapsible Search & Clean Segmented Tabs */}
         <View style={dynamicStyles.searchFilterContainer}>
-          <View style={dynamicStyles.searchInputWrapper}>
-            <Ionicons name="search-outline" size={16} color={colors.textMuted} style={dynamicStyles.searchIcon} />
-            <TextInput
-              value={searchQuery}
-              onChangeText={setSearchQuery}
-              placeholder="Search person, notes, accounts..."
-              placeholderTextColor={colors.textMuted}
-              textColor={colors.textPrimary}
-              style={dynamicStyles.searchInput}
-              underlineColor="transparent"
-              activeUnderlineColor="transparent"
-            />
-            {searchQuery.length > 0 && (
-              <TouchableOpacity
-                onPress={() => setSearchQuery('')}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                style={dynamicStyles.searchClearBtn}
-              >
-                <Ionicons name="close-circle" size={16} color={colors.textMuted} />
-              </TouchableOpacity>
-            )}
-          </View>
+          {(showSearch || searchQuery.length > 0) && (
+            <View style={dynamicStyles.searchInputWrapper}>
+              <Ionicons name="search-outline" size={16} color={colors.textMuted} style={dynamicStyles.searchIcon} />
+              <TextInput
+                value={searchQuery}
+                onChangeText={setSearchQuery}
+                placeholder="Search person, notes, accounts..."
+                placeholderTextColor={colors.textMuted}
+                textColor={colors.textPrimary}
+                style={dynamicStyles.searchInput}
+                underlineColor="transparent"
+                activeUnderlineColor="transparent"
+                autoFocus={showSearch}
+              />
+              {searchQuery.length > 0 && (
+                <TouchableOpacity
+                  onPress={() => setSearchQuery('')}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  style={dynamicStyles.searchClearBtn}
+                >
+                  <Ionicons name="close-circle" size={16} color={colors.textMuted} />
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
 
-          {/* Filter Pills */}
-          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={dynamicStyles.filterPillsRow}>
+          {/* 3-Tab Segmented Control */}
+          <View style={dynamicStyles.segmentedControl}>
             {(
               [
-                { id: 'all', label: 'All Contacts', count: personLedgers.length },
-                { id: 'pending', label: 'Pending', count: pendingContactCount },
-                { id: 'settled', label: 'Settled', count: personLedgers.filter((p) => p.status === 'settled').length },
-                { id: 'lent', label: 'Owed to You (+)', count: personLedgers.filter((p) => p.netBalance > 0).length },
-                { id: 'borrowed', label: 'You Owe (−)', count: personLedgers.filter((p) => p.netBalance < 0).length },
+                { id: 'all', label: 'All' },
+                { id: 'pending', label: 'Pending' },
+                { id: 'settled', label: 'Settled' },
               ] as const
             ).map((tab) => {
               const active = filter === tab.id;
@@ -643,46 +654,26 @@ export const BorrowsScreen = () => {
                     setFilter(tab.id);
                   }}
                   style={[
-                    dynamicStyles.filterChip,
-                    active && {
-                      borderColor: accent.hex,
-                      backgroundColor: `${accent.hex}18`,
-                    },
+                    dynamicStyles.segmentTab,
+                    active && { backgroundColor: colors.surface, borderColor: colors.border },
                   ]}
-                  activeOpacity={0.7}
+                  activeOpacity={0.75}
                 >
                   <Text
                     style={[
-                      dynamicStyles.filterChipText,
-                      active && { color: accent.hex, fontWeight: '700' },
+                      dynamicStyles.segmentTabText,
+                      active && { color: colors.textPrimary, fontWeight: '700' },
                     ]}
                   >
                     {tab.label}
                   </Text>
-                  <View
-                    style={[
-                      dynamicStyles.filterCountBadge,
-                      active
-                        ? { backgroundColor: `${accent.hex}33` }
-                        : { backgroundColor: colors.surfaceLight },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        dynamicStyles.filterCountBadgeText,
-                        active ? { color: accent.hex } : { color: colors.textMuted },
-                      ]}
-                    >
-                      {tab.count}
-                    </Text>
-                  </View>
                 </TouchableOpacity>
               );
             })}
-          </ScrollView>
+          </View>
         </View>
 
-        {/* 4. Unified Person Ledgers List (Person-First View) */}
+        {/* 4. Unified Person Ledgers List (Clean Single-Row Cards) */}
         {filteredPersonLedgers.length > 0 ? (
           filteredPersonLedgers.map((person) => {
             const isSettled = person.status === 'settled' && person.pendingCount === 0;
@@ -690,6 +681,7 @@ export const BorrowsScreen = () => {
             const youOwe = person.netBalance < 0;
             const netThemeColor = owesYou ? colors.lent : youOwe ? colors.borrowed : colors.income;
             const isExpanded = !!expandedPersons[person.personName];
+            const hasCents = Math.round(Math.abs(person.netBalance) * 100) % 100 !== 0;
 
             return (
               <View
@@ -699,71 +691,37 @@ export const BorrowsScreen = () => {
                   isSettled && dynamicStyles.personCardSettled,
                 ]}
               >
-                {/* Person Card Header */}
+                {/* Clean Single-Row Person Header */}
                 <TouchableOpacity
                   onPress={() => togglePersonExpand(person.personName)}
-                  activeOpacity={0.8}
+                  activeOpacity={0.75}
                   style={dynamicStyles.personCardHeader}
                 >
-                  <View style={dynamicStyles.personAvatarCol}>
-                    <View
+                  <View
+                    style={[
+                      dynamicStyles.personAvatar,
+                      { backgroundColor: isSettled ? colors.surfaceLight : `${person.avatarColor}20` },
+                    ]}
+                  >
+                    <Text
                       style={[
-                        dynamicStyles.personAvatar,
-                        { backgroundColor: isSettled ? colors.surfaceLight : `${person.avatarColor}22` },
+                        dynamicStyles.personAvatarText,
+                        { color: isSettled ? colors.textMuted : person.avatarColor },
                       ]}
                     >
-                      <Text
-                        style={[
-                          dynamicStyles.personAvatarText,
-                          { color: isSettled ? colors.textMuted : person.avatarColor },
-                        ]}
-                      >
-                        {person.personName.charAt(0).toUpperCase()}
-                      </Text>
-                    </View>
-                  </View>
-
-                  <View style={dynamicStyles.personInfoCol}>
-                    <View style={dynamicStyles.personNameRow}>
-                      <Text style={dynamicStyles.personNameText} numberOfLines={1}>
-                        {person.personName}
-                      </Text>
-                      <View
-                        style={[
-                          dynamicStyles.personStatusTag,
-                          {
-                            backgroundColor: isSettled
-                              ? `${colors.income}1A`
-                              : owesYou
-                              ? `${colors.lent}1A`
-                              : `${colors.borrowed}1A`,
-                            borderColor: isSettled
-                              ? `${colors.income}44`
-                              : owesYou
-                              ? `${colors.lent}44`
-                              : `${colors.borrowed}44`,
-                          },
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            dynamicStyles.personStatusTagText,
-                            {
-                              color: isSettled ? colors.income : owesYou ? colors.lent : colors.borrowed,
-                            },
-                          ]}
-                        >
-                          {isSettled ? 'SETTLED' : owesYou ? 'OWES YOU' : 'YOU OWE'}
-                        </Text>
-                      </View>
-                    </View>
-
-                    <Text style={dynamicStyles.personMetaText}>
-                      {person.entries.length} {person.entries.length === 1 ? 'entry' : 'entries'} • Last: {formatDateLabel(person.lastActivityDate)}
+                      {person.personName.charAt(0).toUpperCase()}
                     </Text>
                   </View>
 
-                  {/* Net Amount Right Column */}
+                  <View style={dynamicStyles.personInfoCol}>
+                    <Text style={dynamicStyles.personNameText} numberOfLines={1}>
+                      {person.personName}
+                    </Text>
+                    <Text style={dynamicStyles.personMetaText} numberOfLines={1}>
+                      {isSettled ? 'Settled' : owesYou ? 'Owes you' : 'You owe'} · {formatDateLabel(person.lastActivityDate)}
+                    </Text>
+                  </View>
+
                   <View style={dynamicStyles.personAmountCol}>
                     <Text
                       style={[
@@ -774,72 +732,45 @@ export const BorrowsScreen = () => {
                     >
                       {owesYou ? '+' : youOwe ? '−' : ''}₹
                       {Math.abs(person.netBalance).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2,
+                        minimumFractionDigits: hasCents ? 2 : 0,
                         maximumFractionDigits: 2,
                       })}
                     </Text>
                     <Ionicons
                       name={isExpanded ? 'chevron-up' : 'chevron-down'}
-                      size={16}
+                      size={14}
                       color={colors.textMuted}
-                      style={{ marginTop: 2, alignSelf: 'flex-end' }}
+                      style={{ marginLeft: 6 }}
                     />
                   </View>
                 </TouchableOpacity>
 
-                {/* Person Quick Actions Bar */}
-                <View style={dynamicStyles.personActionBar}>
-                  {!isSettled ? (
-                    <TouchableOpacity
-                      onPress={() => handleOpenPersonSettleModal(person)}
-                      style={[dynamicStyles.actionBtnPrimary, { backgroundColor: accent.hex }]}
-                      activeOpacity={0.8}
-                    >
-                      <Ionicons name="checkmark-done" size={14} color={colors.textInverse} style={{ marginRight: 4 }} />
-                      <Text style={dynamicStyles.actionBtnPrimaryText}>Settle / Repay</Text>
-                    </TouchableOpacity>
-                  ) : (
-                    <View style={dynamicStyles.settledBadgeInline}>
-                      <Ionicons name="checkmark-circle-outline" size={14} color={colors.income} style={{ marginRight: 4 }} />
-                      <Text style={dynamicStyles.settledBadgeInlineText}>All Cleared</Text>
-                    </View>
-                  )}
-
-                  <TouchableOpacity
-                    onPress={() => handleOpenAddModal('lent', person.personName)}
-                    style={dynamicStyles.actionBtnSecondary}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons name="add-circle-outline" size={14} color={colors.textSecondary} style={{ marginRight: 4 }} />
-                    <Text style={dynamicStyles.actionBtnSecondaryText}>+ Add Entry</Text>
-                  </TouchableOpacity>
-
-                  <TouchableOpacity
-                    onPress={() => togglePersonExpand(person.personName)}
-                    style={dynamicStyles.historyToggleBtn}
-                    activeOpacity={0.7}
-                  >
-                    <Ionicons
-                      name={isExpanded ? 'chevron-up-outline' : person.pendingCount > 0 ? 'layers-outline' : 'time-outline'}
-                      size={13}
-                      color={colors.textMuted}
-                      style={{ marginRight: 3 }}
-                    />
-                    <Text style={dynamicStyles.historyToggleText}>
-                      {isExpanded ? 'Hide' : person.pendingCount > 0 ? 'Active Entries' : 'History'}
-                    </Text>
-                  </TouchableOpacity>
-                </View>
-
-                {/* Expandable History Table */}
+                {/* Expandable Ledger + Actions */}
                 {isExpanded && (
                   <View style={dynamicStyles.expandedHistoryBox}>
-                    <View style={dynamicStyles.expandedHeaderRow}>
-                      <Text style={dynamicStyles.expandedHeaderTitle}>
-                        {person.pendingCount > 0 ? 'ACTIVE LEDGER ENTRIES' : 'TRANSACTION HISTORY'}
-                      </Text>
+                    <View style={dynamicStyles.expandedActionRow}>
+                      {!isSettled && (
+                        <TouchableOpacity
+                          onPress={() => handleOpenPersonSettleModal(person)}
+                          style={[dynamicStyles.actionBtnPrimary, { backgroundColor: accent.hex }]}
+                          activeOpacity={0.8}
+                        >
+                          <Ionicons name="checkmark-done" size={14} color={colors.textInverse} style={{ marginRight: 4 }} />
+                          <Text style={dynamicStyles.actionBtnPrimaryText}>Settle / Repay</Text>
+                        </TouchableOpacity>
+                      )}
+
+                      <TouchableOpacity
+                        onPress={() => handleOpenAddModal('lent', person.personName)}
+                        style={dynamicStyles.actionBtnSecondary}
+                        activeOpacity={0.7}
+                      >
+                        <Ionicons name="add" size={14} color={colors.textSecondary} style={{ marginRight: 3 }} />
+                        <Text style={dynamicStyles.actionBtnSecondaryText}>Add Entry</Text>
+                      </TouchableOpacity>
+
                       <Text style={dynamicStyles.expandedHeaderCount}>
-                        {person.entries.length} items
+                        {person.entries.length} {person.entries.length === 1 ? 'entry' : 'entries'}
                       </Text>
                     </View>
 
@@ -1310,6 +1241,7 @@ export const BorrowsScreen = () => {
                                 numberOfLines={1}
                               >
                                 {acc.name}
+                                {acc.id === settleOriginalAccountId ? ' (Original)' : ''}
                               </Text>
                               <Text style={dynamicStyles.accountChipBal}>
                                 ₹{Number(acc.current_balance || 0).toLocaleString('en-IN')}
@@ -1602,6 +1534,7 @@ export const BorrowsScreen = () => {
                                 numberOfLines={1}
                               >
                                 {acc.name}
+                                {acc.id === settleOriginalAccountId ? ' (Original)' : ''}
                               </Text>
                               <Text style={dynamicStyles.accountChipBal}>
                                 ₹{Number(acc.current_balance || 0).toLocaleString('en-IN')}
@@ -1785,6 +1718,7 @@ export const BorrowsScreen = () => {
                                 numberOfLines={1}
                               >
                                 {acc.name}
+                                {acc.id === settleOriginalAccountId ? ' (Original)' : ''}
                               </Text>
                               <Text style={dynamicStyles.accountChipBal}>
                                 ₹{Number(acc.current_balance || 0).toLocaleString('en-IN')}
@@ -1954,15 +1888,30 @@ const getStyles = (colors: ThemeColors, accentHex: string) =>
       flex: 1,
     },
     appTitle: {
-      fontSize: 16,
+      fontSize: 17,
       fontWeight: '800',
       color: colors.textPrimary,
-      letterSpacing: 0.5,
+      letterSpacing: 0.2,
     },
     subtitle: {
       fontSize: 12,
       color: colors.textSecondary,
-      marginTop: 2,
+      marginTop: 1,
+    },
+    headerActions: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    headerIconBtn: {
+      width: 34,
+      height: 34,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.background,
+      alignItems: 'center',
+      justifyContent: 'center',
     },
     headerAddBtn: {
       flexDirection: 'row',
@@ -1988,35 +1937,24 @@ const getStyles = (colors: ThemeColors, accentHex: string) =>
     },
     summaryCard: {
       flex: 1,
-      backgroundColor: colors.surface,
       borderRadius: 12,
       borderWidth: 1,
-      borderColor: colors.border,
-      borderLeftWidth: 3.5,
-      padding: SPACING.sm,
+      padding: SPACING.md,
       justifyContent: 'space-between',
     },
     summaryCardTop: {
       flexDirection: 'row',
-      justifyContent: 'space-between',
       alignItems: 'center',
-      marginBottom: 4,
+      gap: 5,
+      marginBottom: 6,
     },
     summaryLabel: {
-      fontSize: 9,
+      fontSize: 10,
       fontWeight: '800',
-      color: colors.textMuted,
-      letterSpacing: 0.3,
-    },
-    iconBadge: {
-      width: 20,
-      height: 20,
-      borderRadius: 10,
-      alignItems: 'center',
-      justifyContent: 'center',
+      letterSpacing: 0.4,
     },
     summaryAmount: {
-      fontSize: 13,
+      fontSize: 18,
       fontWeight: '800',
     },
     searchFilterContainer: {
@@ -2045,110 +1983,86 @@ const getStyles = (colors: ThemeColors, accentHex: string) =>
     searchClearBtn: {
       padding: 4,
     },
-    filterPillsRow: {
-      gap: 8,
-      paddingVertical: 2,
-    },
-    filterChip: {
+    segmentedControl: {
       flexDirection: 'row',
-      alignItems: 'center',
-      backgroundColor: colors.surface,
+      backgroundColor: colors.surfaceLight,
+      borderRadius: 10,
+      padding: 3,
       borderWidth: 1,
       borderColor: colors.border,
-      paddingHorizontal: 10,
-      paddingVertical: 6,
-      borderRadius: 20,
-      gap: 6,
     },
-    filterChipText: {
+    segmentTab: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingVertical: 7,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: 'transparent',
+    },
+    segmentTabText: {
       fontSize: 12,
       fontWeight: '600',
       color: colors.textSecondary,
     },
-    filterCountBadge: {
-      paddingHorizontal: 6,
-      paddingVertical: 1,
-      borderRadius: 10,
-    },
-    filterCountBadgeText: {
-      fontSize: 10,
-      fontWeight: '700',
-    },
     personCard: {
       backgroundColor: colors.surface,
-      borderRadius: 14,
+      borderRadius: 12,
       borderWidth: 1,
       borderColor: colors.border,
-      marginBottom: SPACING.md,
+      marginBottom: SPACING.sm,
       overflow: 'hidden',
     },
     personCardSettled: {
-      opacity: 0.85,
+      opacity: 0.8,
       backgroundColor: colors.surfaceLight,
     },
     personCardHeader: {
       flexDirection: 'row',
       alignItems: 'center',
-      padding: SPACING.md,
-    },
-    personAvatarCol: {
-      marginRight: SPACING.md,
+      paddingHorizontal: SPACING.md,
+      paddingVertical: 12,
     },
     personAvatar: {
-      width: 44,
-      height: 44,
-      borderRadius: 22,
+      width: 38,
+      height: 38,
+      borderRadius: 19,
       alignItems: 'center',
       justifyContent: 'center',
+      marginRight: SPACING.md,
     },
     personAvatarText: {
-      fontSize: 18,
+      fontSize: 15,
       fontWeight: '800',
     },
     personInfoCol: {
       flex: 1,
-    },
-    personNameRow: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 8,
+      paddingRight: 8,
     },
     personNameText: {
-      fontSize: 16,
-      fontWeight: '800',
+      fontSize: 15,
+      fontWeight: '700',
       color: colors.textPrimary,
-      flexShrink: 1,
-    },
-    personStatusTag: {
-      paddingHorizontal: 6,
-      paddingVertical: 2,
-      borderRadius: 4,
-      borderWidth: 1,
-    },
-    personStatusTagText: {
-      fontSize: 9,
-      fontWeight: '800',
-      letterSpacing: 0.3,
     },
     personMetaText: {
-      fontSize: 11,
+      fontSize: 12,
       color: colors.textSecondary,
-      marginTop: 3,
+      marginTop: 2,
     },
     personAmountCol: {
-      alignItems: 'flex-end',
-      marginLeft: SPACING.sm,
-    },
-    personAmountText: {
-      fontSize: 16,
-      fontWeight: '800',
-    },
-    personActionBar: {
       flexDirection: 'row',
       alignItems: 'center',
-      paddingHorizontal: SPACING.md,
-      paddingBottom: SPACING.md,
+      marginLeft: SPACING.xs,
+    },
+    personAmountText: {
+      fontSize: 15,
+      fontWeight: '800',
+    },
+    expandedActionRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
       gap: 8,
+      marginBottom: SPACING.sm,
     },
     actionBtnPrimary: {
       flexDirection: 'row',
@@ -2222,8 +2136,10 @@ const getStyles = (colors: ThemeColors, accentHex: string) =>
       letterSpacing: 0.5,
     },
     expandedHeaderCount: {
-      fontSize: 10,
+      fontSize: 11,
+      fontWeight: '600',
       color: colors.textMuted,
+      marginLeft: 'auto',
     },
     timelineEntryRow: {
       flexDirection: 'row',

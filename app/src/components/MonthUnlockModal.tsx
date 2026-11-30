@@ -45,7 +45,7 @@ export const MonthUnlockModal: React.FC<MonthUnlockModalProps> = ({
   const [enteredCode, setEnteredCode] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const inputRef = useRef<TextInput>(null);
+  const inputRef = useRef<React.ComponentRef<typeof TextInput>>(null);
 
   // Regenerate challenge when modal opens or month changes
   useEffect(() => {

@@ -80,7 +80,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
 
   const { transactions, accounts, categories } = useFinanceStore();
   const { keyboardHeight, isKeyboardVisible } = useKeyboard();
-  const byokScrollRef = useRef<ScrollView>(null);
+  const byokScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   // Gemini BYOK Modal & Key State
   const [byokModalVisible, setByokModalVisible] = useState(false);

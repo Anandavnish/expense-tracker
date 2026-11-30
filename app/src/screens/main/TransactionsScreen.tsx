@@ -693,6 +693,8 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
             { key: 'income', label: 'Income', color: colors.income },
             { key: 'borrow_given', label: 'Lent', color: colors.lent },
             { key: 'borrow_taken', label: 'Borrowed', color: colors.borrowed },
+            { key: 'loan_repayment_received', label: 'Repaid In', color: colors.income },
+            { key: 'loan_repayment_sent', label: 'Repaid Out', color: colors.expense },
           ] as const
         ).map((item) => {
           const isAll = item.key === 'all';
@@ -1216,6 +1218,8 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
                       { key: 'income' as TransactionType, label: 'Income', color: colors.income },
                       { key: 'borrow_given' as TransactionType, label: 'Lent', color: colors.lent },
                       { key: 'borrow_taken' as TransactionType, label: 'Borrowed', color: colors.borrowed },
+                      { key: 'loan_repayment_received' as TransactionType, label: 'Repaid In', color: colors.income },
+                      { key: 'loan_repayment_sent' as TransactionType, label: 'Repaid Out', color: colors.expense },
                     ].map((item) => {
                       const active = selectedTypes.includes(item.key);
                       return (

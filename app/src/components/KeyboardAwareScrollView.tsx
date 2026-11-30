@@ -12,7 +12,7 @@ export interface KeyboardAwareScrollViewProps extends ScrollViewProps {
   extraScrollHeight?: number;
 }
 
-export const KeyboardAwareScrollView = forwardRef<ScrollView, KeyboardAwareScrollViewProps>(
+export const KeyboardAwareScrollView = forwardRef<React.ComponentRef<typeof ScrollView>, KeyboardAwareScrollViewProps>(
   (
     {
       children,
@@ -23,10 +23,10 @@ export const KeyboardAwareScrollView = forwardRef<ScrollView, KeyboardAwareScrol
     },
     ref
   ) => {
-    const internalScrollRef = useRef<ScrollView>(null);
+    const internalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
     const { keyboardHeight, isKeyboardVisible } = useKeyboard();
 
-    useImperativeHandle(ref, () => internalScrollRef.current as ScrollView);
+    useImperativeHandle(ref, () => internalScrollRef.current as React.ComponentRef<typeof ScrollView>);
 
     // Compute dynamic bottom padding when the keyboard is open
     const flattenedContentStyle = StyleSheet.flatten(contentContainerStyle) as ViewStyle || {};

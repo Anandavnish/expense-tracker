@@ -455,13 +455,15 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
                         ₹{cycleDues.billedDues.toLocaleString('en-IN')}
                       </Text>
                       <Text style={styles.cycleSplitSub}>
-                        {account.payment_due_day
-                          ? cycleDues.daysUntilDue !== null
-                            ? cycleDues.daysUntilDue === 0
-                              ? 'Due Today'
-                              : `Due in ${cycleDues.daysUntilDue}d`
-                            : `Due Day ${account.payment_due_day}`
-                          : 'Due date not set'}
+                        {cycleDues.daysUntilDue !== null
+                          ? cycleDues.daysUntilDue === 0
+                            ? account.payment_due_day ? 'Due Today' : 'Due Today (est.)'
+                            : account.payment_due_day
+                              ? `Due in ${cycleDues.daysUntilDue}d`
+                              : `Due in ${cycleDues.daysUntilDue}d (est.)`
+                          : account.payment_due_day
+                            ? `Due Day ${account.payment_due_day}`
+                            : 'Due date not set'}
                       </Text>
                     </View>
 
@@ -1071,7 +1073,7 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => !isDeleting && setDeleteConfirmModalVisible(false)}
+        onRequestClose={() => { if (!isDeleting) setDeleteConfirmModalVisible(false); }}
       >
         <View style={styles.modalOverlay}>
           <View style={styles.deleteConfirmCard}>

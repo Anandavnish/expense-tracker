@@ -17,6 +17,7 @@ export interface Account {
   billing_cycle_day?: number | null;
   payment_due_day?: number | null;
   current_statement_billed_due?: number | null;
+  current_statement_date?: string | null;
   custom_icon?: string | null;
   custom_color?: string | null;
   display_order?: number;
@@ -144,6 +145,41 @@ export interface LearnedMerchantRule {
   source: RuleSource;
   confidence: number;
   usage_count: number;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface MonthlySnapshotAccount {
+  id: string;
+  name: string;
+  type: AccountType;
+  current_balance: number;
+  credit_limit: number | null;
+}
+
+export interface MonthlySnapshotLoan {
+  id: string;
+  person_name: string;
+  type: LoanType;
+  amount: number;
+  date: string;
+  linked_transaction_id: string | null;
+}
+
+export interface MonthlySnapshot {
+  id?: string;
+  user_id: string;
+  month: string; // YYYY-MM
+  net_worth: number;
+  liquid_total: number;
+  total_lent: number;
+  total_borrowed: number;
+  total_credit_debt: number;
+  total_income: number;
+  total_expense: number;
+  accounts_snapshot: MonthlySnapshotAccount[];
+  loans_snapshot: MonthlySnapshotLoan[];
+  is_finalized: boolean;
   created_at?: string;
   updated_at?: string;
 }

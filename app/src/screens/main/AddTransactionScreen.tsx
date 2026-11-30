@@ -47,7 +47,7 @@ interface AddTransactionScreenProps {
   route?: any;
 }
 
-const PAID_BY_FRIEND_ENABLED = false;
+const PAID_BY_FRIEND_ENABLED = true;
 
 const formatLocalDate = (d: Date) => {
   const year = d.getFullYear();
@@ -95,6 +95,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     loanPayments,
     addCategory,
     addTransactionOptimistic,
+    addPaidByFriendExpenseOptimistic,
     createLoan,
     isMonthLocked,
   } = useFinanceStore();
@@ -113,7 +114,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     return Array.from(names).slice(0, 5);
   }, [loans]);
 
-  const scrollViewRef = useRef<ScrollView>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   const today = useMemo(() => new Date(), []);
   const params = route?.params;
@@ -970,7 +971,21 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
     setFormError(null);
 
-    if (type === 'borrow_given' || type === 'borrow_taken') {
+    if (PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) {
+      const res = await addPaidByFriendExpenseOptimistic({
+        user_id: user.id,
+        account_id: null,
+        amount: numAmount,
+        category,
+        note: note.trim() || null,
+        date,
+        friend_name: friendPaidName.trim(),
+      });
+      if (!res.success) {
+        Alert.alert('Expense Error', res.error || 'Failed to save friend-paid expense');
+        return;
+      }
+    } else if (type === 'borrow_given' || type === 'borrow_taken') {
       const loanType = type === 'borrow_taken' ? 'borrowed' : 'lent';
       const roundedAmount = Number(numAmount.toFixed(2));
       const dateStr = date ? date.slice(0, 10) : formatLocalDate(new Date());

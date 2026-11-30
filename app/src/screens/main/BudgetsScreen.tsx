@@ -69,7 +69,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
 
   const isLocked = isMonthLocked(selectedMonth);
 
-  const scrollViewRef = useRef<ScrollView>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const draftLimits = useRef<Record<string, string>>({});
   const fetchRequestId = useRef(0);
 
@@ -1385,7 +1385,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => !isDeletingBudget && setBudgetToDelete(null)}
+        onRequestClose={() => { if (!isDeletingBudget) setBudgetToDelete(null); }}
       >
         <View style={styles.modalOverlay}>
           <View style={[styles.deleteModalContainer, { backgroundColor: colors.surface, borderColor: colors.border }]}>

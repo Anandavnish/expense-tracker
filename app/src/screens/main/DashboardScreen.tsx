@@ -32,6 +32,7 @@ import {
   calculateHistoricalNetWorth,
   calculateCreditCardCycleDues,
   calculateAggregateCreditCycleDues,
+  getMonthLockStatus,
 } from '../../store/financeStore';
 import { toPaise, fromPaise } from '../../utils/loans';
 import { useSettingsStore } from '../../store/settingsStore';
@@ -154,8 +155,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const { accent, colors, hasGeminiApiKey, showAiOverviewOnDashboard } = useSettingsStore();
   const styles = useMemo(() => getStyles(colors), [colors]);
 
-  const sourceModalScrollRef = useRef<ScrollView>(null);
-  const categoryModalScrollRef = useRef<ScrollView>(null);
+  const sourceModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const categoryModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const { keyboardHeight, isKeyboardVisible } = useKeyboard();
 
   const {
@@ -163,6 +164,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     transactions,
     loans,
     loanPayments,
+    monthlySnapshots,
     budgetSummaries,
     selectedMonth,
     categories,
@@ -178,10 +180,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     updateCategory,
     removeCategory,
     reorderCategories,
+    resetCategoriesToDefault,
     inlineError,
     setInlineError,
     isMonthLocked,
     lockMonth,
+    ensureMonthlySnapshot,
     getUnlockRemainingSeconds,
   } = useFinanceStore();
 
@@ -455,16 +459,36 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     }
   };
 
-  // Calculations for Net Worth Formula (Historical closing balances if past month, 0 if future):
+  const activeSnapshot = useMemo(() => {
+    if (!isPastMonth || !isLocked) return null;
+    return monthlySnapshots.find((s) => s.month === selectedMonth) || null;
+  }, [isPastMonth, isLocked, monthlySnapshots, selectedMonth]);
+
+  useEffect(() => {
+    if (!isPastMonth || !isLocked) return;
+    const lockStatus = getMonthLockStatus(selectedMonth);
+    if (!activeSnapshot || (!activeSnapshot.is_finalized && lockStatus.isFullyClosed)) {
+      ensureMonthlySnapshot(selectedMonth).catch(() => {});
+    }
+  }, [isPastMonth, isLocked, selectedMonth, activeSnapshot, ensureMonthlySnapshot]);
+
+  // Calculations for Net Worth Formula (Frozen snapshot if locked past month, else historical/live):
   const effectiveAccounts = useMemo(() => {
     if (isFutureMonth) {
       return accounts.map((acc) => ({ ...acc, current_balance: 0 }));
+    }
+    if (isPastMonth && activeSnapshot) {
+      const snapMap = new Map(activeSnapshot.accounts_snapshot.map((a) => [a.id, a]));
+      return accounts.map((acc) => {
+        const snap = snapMap.get(acc.id);
+        return snap ? { ...acc, current_balance: snap.current_balance } : { ...acc, current_balance: 0 };
+      });
     }
     if (isPastMonth) {
       return getHistoricalAccountBalances(accounts, transactions, selectedMonth);
     }
     return accounts;
-  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth]);
+  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, activeSnapshot]);
 
   // 1. Liquid Assets: SUM(all bank accounts + cash)
   const liquidAccounts = effectiveAccounts.filter(
@@ -475,10 +499,24 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     0
   );
 
-  // 2. Lent & Borrowed (Using getHistoricalBorrows with loans/loanPayments only)
+  // 2. Lent & Borrowed (Frozen snapshot if locked past month, else getHistoricalBorrows)
   const effectiveBorrows = useMemo(() => {
+    if (isPastMonth && activeSnapshot) {
+      return activeSnapshot.loans_snapshot.map((l) => ({
+        id: l.id,
+        user_id: activeSnapshot.user_id,
+        person_name: l.person_name,
+        amount: l.amount,
+        type: l.type,
+        status: 'pending' as const,
+        date: l.date,
+        linked_transaction_id: l.linked_transaction_id,
+        created_at: activeSnapshot.created_at || l.date,
+        updated_at: activeSnapshot.updated_at || l.date,
+      }));
+    }
     return getHistoricalBorrows([], transactions, selectedMonth, loans, loanPayments);
-  }, [transactions, selectedMonth, loans, loanPayments]);
+  }, [transactions, selectedMonth, loans, loanPayments, isPastMonth, activeSnapshot]);
 
   const lentPeople = new Set<string>();
   const borrowedPeople = new Set<string>();
@@ -538,11 +576,14 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     if (isFutureMonth) {
       return 0;
     }
+    if (isPastMonth && activeSnapshot) {
+      return Number(activeSnapshot.net_worth || 0);
+    }
     if (isPastMonth) {
       return calculateHistoricalNetWorth(accounts, [], transactions, selectedMonth, loans, loanPayments);
     }
     return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
-  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments]);
+  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments, activeSnapshot]);
 
   const formattedNetWorth = fullNetWorth < 0
     ? `−₹${Math.abs(fullNetWorth).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
@@ -611,30 +652,41 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     budgetPct >= 1 ? colors.alert : budgetPct > 0.8 ? colors.warning : accent.hex;
 
   // Category spending for selected month (excluding Credit Card Payment)
+  // Matches category names case-insensitively against the user's configured list
   const categorySpendingMap = useMemo(() => {
     const map: Record<string, number> = {};
+    const canonicalByLower: Record<string, string> = {};
+
     categories
       .filter((cat) => cat !== 'Credit Card Payment')
       .forEach((cat) => {
-        map[cat] = 0;
+        const clean = cat.trim();
+        map[clean] = 0;
+        canonicalByLower[clean.toLowerCase()] = clean;
       });
+
+    const resolveKey = (rawCat: string) => {
+      const clean = rawCat.trim();
+      return canonicalByLower[clean.toLowerCase()] || clean;
+    };
+
+    const budgetedLowers = new Set<string>();
 
     // Check budgetSummaries first
     budgetSummaries.forEach((bs) => {
       if (bs.category && bs.category !== 'Credit Card Payment') {
-        map[bs.category] = Number(bs.spent || 0);
+        const key = resolveKey(bs.category);
+        budgetedLowers.add(key.toLowerCase());
+        map[key] = Number(bs.spent || 0);
       }
     });
 
     // Also scan transactions for that month to capture all categories
     transactions.forEach((tx) => {
-      if (tx.type === 'expense' && tx.category !== 'Credit Card Payment' && tx.date.startsWith(selectedMonth)) {
-        if (map[tx.category] !== undefined) {
-          if (!budgetSummaries.some((bs) => bs.category === tx.category)) {
-            map[tx.category] += Number(tx.amount);
-          }
-        } else {
-          map[tx.category] = (map[tx.category] || 0) + Number(tx.amount);
+      if (tx.type === 'expense' && tx.category && tx.category !== 'Credit Card Payment' && tx.date.startsWith(selectedMonth)) {
+        const key = resolveKey(tx.category);
+        if (!budgetedLowers.has(key.toLowerCase())) {
+          map[key] = (map[key] || 0) + Number(tx.amount);
         }
       }
     });
@@ -648,7 +700,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     return Math.max(1, ...vals);
   }, [categorySpendingMap]);
 
-  // Dynamic display categories: strictly follows user store categories order + appends any historical categories with spend/budgets for this month
+  // Dynamic display categories: follows user/master order for active (>0) categories,
+  // appends historical categories with spend/budgets, and auto-sequences ₹0 categories to the bottom
   const displayCategories = useMemo(() => {
     const set = new Set<string>();
     const list: string[] = [];
@@ -672,7 +725,18 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     budgetSummaries.forEach((bs) => {
       if (bs.category) addCat(bs.category);
     });
-    return list;
+
+    // 3. Auto-sequence: move ₹0 categories to the bottom while preserving relative order
+    const nonZero: string[] = [];
+    const zero: string[] = [];
+    list.forEach((cat) => {
+      if ((categorySpendingMap[cat] || 0) > 0) {
+        nonZero.push(cat);
+      } else {
+        zero.push(cat);
+      }
+    });
+    return [...nonZero, ...zero];
   }, [categories, categorySpendingMap, budgetSummaries]);
 
   // Data formatted specifically for the CategoryDonutChart (only categories with spend > 0)
@@ -2123,49 +2187,6 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   </Text>
                 </TouchableOpacity>
               </View>
-
-              {/* Show top 2 active pending items for instant context */}
-              <View style={styles.borrowMiniList}>
-                {effectiveBorrows.slice(0, 2).map((b) => {
-                  const { type, displayName } = parseBorrowDetails(b, transactions);
-                  const isLent = type !== 'borrowed';
-                  return (
-                    <TouchableOpacity
-                      key={b.id}
-                      style={styles.borrowMiniItem}
-                      onPress={() => navigation.navigate('Borrows')}
-                      activeOpacity={0.7}
-                    >
-                      <View style={styles.borrowMiniLeft}>
-                        <View
-                          style={[
-                            styles.borrowMiniBadge,
-                            { backgroundColor: isLent ? colors.lentMuted : colors.borrowedMuted },
-                          ]}
-                        >
-                          <Ionicons
-                            name={isLent ? 'arrow-up' : 'arrow-down'}
-                            size={12}
-                            color={isLent ? colors.lent : colors.borrowed}
-                          />
-                        </View>
-                        <Text style={styles.borrowMiniName} numberOfLines={1}>
-                          {displayName || b.person_name}
-                        </Text>
-                      </View>
-                      <Text
-                        style={[
-                          styles.borrowMiniAmount,
-                          TYPOGRAPHY.tabularText,
-                          { color: isLent ? colors.lent : colors.borrowed },
-                        ]}
-                      >
-                        {isLent ? '+' : '−'}₹{Number(b.amount || 0).toLocaleString('en-IN')}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
             </View>
           )}
         </View>
@@ -2209,15 +2230,28 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
               const catIcon = getCategoryIconProps(cat);
               const iconColor = chartColor || catIcon.color;
+              const spendPct =
+                totalCategoryExpenses > 0 && spent > 0
+                  ? Math.round((spent / totalCategoryExpenses) * 100)
+                  : 0;
+              const isZeroSpend = spent <= 0;
 
               return (
-                <View key={cat} style={styles.categorySpendRow}>
+                <View
+                  key={cat}
+                  style={[styles.categorySpendRow, isZeroSpend && { opacity: 0.5 }]}
+                >
                   <View style={styles.categorySpendHeader}>
                     <View style={styles.categorySpendLeft}>
                       <View style={[styles.categoryMiniIconBadge, { backgroundColor: iconColor + '15' }]}>
                         <Ionicons name={catIcon.name} size={14} color={iconColor} />
                       </View>
                       <Text style={styles.categorySpendName}>{cat}</Text>
+                      {!isZeroSpend && spendPct > 0 && (
+                        <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textMuted, marginLeft: 6 }}>
+                          {spendPct}%
+                        </Text>
+                      )}
                     </View>
                     <Text style={[styles.categorySpendAmount, TYPOGRAPHY.tabularText]}>
                       ₹{spent.toLocaleString('en-IN', { minimumFractionDigits: 0 })}
@@ -2955,12 +2989,16 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                     onReorder={reorderAccounts}
                     colors={colors}
                     accentColor={accent.hex}
-                    itemHeight={64}
+                    itemHeight={72}
                     gap={8}
                     onDragBegin={() => setIsSourcesDragging(true)}
                     onDragEnd={() => setIsSourcesDragging(false)}
                     renderContent={(acc) => {
                       const { title } = getAccountDisplay(acc);
+                      const creditDues =
+                        acc.type === 'credit_card'
+                          ? calculateCreditCardCycleDues(acc, transactions)
+                          : null;
 
                       return (
                         <TouchableOpacity
@@ -2976,37 +3014,57 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                                 {title}
                               </Text>
                             </View>
-                            <View style={styles.managerItemMetaRow}>
-                              <Text style={styles.managerItemType}>
-                                {acc.type === 'credit_card'
-                                  ? 'Credit Card'
-                                  : acc.type === 'cash'
-                                  ? 'Cash'
-                                  : 'Bank'}
-                              </Text>
-                              <Text style={styles.managerItemBullet}>•</Text>
-                              <Text
-                                style={[
-                                  styles.managerItemBalance,
-                                  TYPOGRAPHY.tabularText,
-                                  {
-                                    color:
-                                      acc.type === 'credit_card'
-                                        ? colors.warning
-                                        : Number(acc.current_balance) >= 0
-                                        ? colors.textPrimary
-                                        : colors.alert,
-                                  },
-                                ]}
-                              >
-                                {acc.type === 'credit_card' ? (() => {
-                                  const dues = calculateCreditCardCycleDues(acc, transactions);
-                                  return dues.isSplitActive
-                                    ? `₹${dues.billedDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + ₹${dues.unbilledDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`
-                                    : `₹${(dues.totalDues > 0 ? dues.totalDues : Math.abs(Math.min(0, Number(acc.current_balance || 0)))).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`;
-                                })() : `₹${Number(acc.current_balance).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
-                              </Text>
-                            </View>
+                            {creditDues?.isSplitActive ? (
+                              <>
+                                <View style={styles.managerItemMetaRow}>
+                                  <Text style={styles.managerItemType}>Credit Card</Text>
+                                </View>
+                                <Text
+                                  style={[
+                                    styles.managerItemBalance,
+                                    TYPOGRAPHY.tabularText,
+                                    { color: colors.warning },
+                                  ]}
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  minimumFontScale={0.85}
+                                >
+                                  {`₹${creditDues.billedDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + ₹${creditDues.unbilledDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`}
+                                </Text>
+                              </>
+                            ) : (
+                              <View style={styles.managerItemMetaRow}>
+                                <Text style={styles.managerItemType}>
+                                  {acc.type === 'credit_card'
+                                    ? 'Credit Card'
+                                    : acc.type === 'cash'
+                                    ? 'Cash'
+                                    : 'Bank'}
+                                </Text>
+                                <Text style={styles.managerItemBullet}>•</Text>
+                                <Text
+                                  style={[
+                                    styles.managerItemBalance,
+                                    TYPOGRAPHY.tabularText,
+                                    {
+                                      color:
+                                        acc.type === 'credit_card'
+                                          ? colors.warning
+                                          : Number(acc.current_balance) >= 0
+                                          ? colors.textPrimary
+                                          : colors.alert,
+                                    },
+                                  ]}
+                                  numberOfLines={1}
+                                  adjustsFontSizeToFit
+                                  minimumFontScale={0.85}
+                                >
+                                  {creditDues
+                                    ? `₹${(creditDues.totalDues > 0 ? creditDues.totalDues : Math.abs(Math.min(0, Number(acc.current_balance || 0)))).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`
+                                    : `₹${Number(acc.current_balance).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                                </Text>
+                              </View>
+                            )}
                           </View>
                         </TouchableOpacity>
                       );
@@ -3053,7 +3111,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => !isDeletingSource && setDeleteTargetAccount(null)}
+        onRequestClose={() => { if (!isDeletingSource) setDeleteTargetAccount(null); }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.deleteConfirmModalCard}>
@@ -3132,7 +3190,34 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               </Text>
             </View>
 
-            <View style={{ width: 36 }} />
+            {!showAddCategoryInput ? (
+              <TouchableOpacity
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  Alert.alert(
+                    'Reset Categories?',
+                    'This will restore the default master category list and original order.',
+                    [
+                      { text: 'Cancel', style: 'cancel' },
+                      {
+                        text: 'Reset',
+                        style: 'destructive',
+                        onPress: () => {
+                          resetCategoriesToDefault();
+                        },
+                      },
+                    ]
+                  );
+                }}
+                style={styles.managerCloseBtn}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                accessibilityLabel="Reset categories to default"
+              >
+                <Ionicons name="refresh-outline" size={18} color={colors.textSecondary} />
+              </TouchableOpacity>
+            ) : (
+              <View style={{ width: 36 }} />
+            )}
           </View>
 
           <View style={{ flex: 1 }}>
@@ -3366,7 +3451,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         transparent
         animationType="fade"
         statusBarTranslucent
-        onRequestClose={() => !isDeletingBudget && setDeleteBudgetModalVisible(false)}
+        onRequestClose={() => { if (!isDeletingBudget) setDeleteBudgetModalVisible(false); }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.deleteConfirmModalCard}>
@@ -4768,6 +4853,7 @@ function getStyles(colors: ThemeColors) {
   },
   draggableContentRow: {
     flex: 1,
+    minWidth: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 12,
@@ -4778,6 +4864,7 @@ function getStyles(colors: ThemeColors) {
   },
   managerItemTextCol: {
     flex: 1,
+    minWidth: 0,
     justifyContent: 'center',
   },
   managerItemName: {
@@ -4803,6 +4890,7 @@ function getStyles(colors: ThemeColors) {
   managerItemBalance: {
     fontSize: 12,
     fontWeight: '600',
+    flexShrink: 1,
   },
   managerItemActions: {
     flexDirection: 'row',

@@ -152,7 +152,7 @@ export const TransactionDetailScreen = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const detailScrollRef = useRef<ScrollView>(null);
+  const detailScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
 
   // Edit Form State
   const [editAmount, setEditAmount] = useState(() => (transaction ? String(transaction.amount) : ''));
