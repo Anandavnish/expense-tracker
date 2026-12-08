@@ -11,11 +11,16 @@ import { sortTransactionsNewestFirst } from '@shared/utils/transactionSort';
 import {
   insertAccountSafe,
   updateAccountSafe,
+  insertTransactionSafe,
+  updateTransactionSafe,
   fetchProfilePreferencesSafe,
   patchProfilePreferencesSafe,
   fetchAiOverviewsSafe,
   upsertAiOverviewSafe,
   mergeAccountMetadataPreferRemote,
+  isSchemaCapabilityMissing,
+  isSchemaColumnOrTableMissingError,
+  markSchemaCapabilityMissing,
   type SyncedAiOverviewEntry,
 } from '@shared/utils/supabaseSync';
 import type {
@@ -53,6 +58,82 @@ const getAccountOrderKey = (uid: string) => `@web_finance_account_order_${uid}_v
 const getAccountMetaKey = (uid: string) => `@web_finance_account_meta_${uid}_v1`;
 const getAiOverviewKey = (uid: string) => `@web_finance_ai_overviews_${uid}_v1`;
 const getPendingAiOverviewKey = (uid: string) => `@web_finance_pending_ai_overviews_${uid}_v1`;
+const getTxTimeMetaKey = (uid: string) => `@web_tx_time_meta_${uid}_v1`;
+
+const loadTxTimeMeta = (uid: string): Record<string, string> => {
+  try {
+    const raw = localStorage.getItem(getTxTimeMetaKey(uid));
+    return raw ? JSON.parse(raw) : {};
+  } catch {
+    return {};
+  }
+};
+
+const saveTxTimeMeta = (uid: string, txId: string, time: string | null | undefined) => {
+  if (!uid || !txId || !time) return;
+  try {
+    const map = loadTxTimeMeta(uid);
+    map[txId] = time;
+    localStorage.setItem(getTxTimeMetaKey(uid), JSON.stringify(map));
+  } catch {
+    /* ignore */
+  }
+};
+
+const formatPaidByFriendNote = (friendName: string, note?: string | null): string => {
+  const cleanFriend = friendName.trim() || 'Friend';
+  const prefix = `[Paid by ${cleanFriend}]`;
+  const cleanNote = (note || '').trim();
+  if (!cleanNote) return prefix;
+  return /^\[Paid by /i.test(cleanNote) ? cleanNote : `${prefix} ${cleanNote}`;
+};
+
+const hydrateTransactionsWeb = (
+  transactions: Transaction[],
+  loans: Loan[] = [],
+  uid?: string | null
+): Transaction[] => {
+  const loanMap = new Map<string, Loan>();
+  for (const l of loans || []) {
+    if (l.linked_transaction_id) {
+      loanMap.set(l.linked_transaction_id, l);
+    }
+  }
+  const timeMeta = uid ? loadTxTimeMeta(uid) : {};
+  const hydrated = transactions.map((tx) => {
+    const linkedLoan = loanMap.get(tx.id);
+    const resolvedTime = tx.transaction_time ?? timeMeta[tx.id] ?? null;
+    let friendName = tx.friend_name || null;
+    let isPaidByFriend = Boolean(tx.paid_by_friend);
+
+    if (tx.type === 'expense' && linkedLoan && linkedLoan.type === 'borrowed') {
+      isPaidByFriend = true;
+      if (!friendName) friendName = linkedLoan.person_name.trim();
+    } else if (tx.type === 'expense' && tx.note && /\[Paid by ([^\]]+)\]/i.test(tx.note)) {
+      const m = tx.note.match(/\[Paid by ([^\]]+)\]/i);
+      if (m && m[1]) {
+        isPaidByFriend = true;
+        if (!friendName) friendName = m[1].trim();
+      }
+    }
+
+    if (isPaidByFriend) {
+      return {
+        ...tx,
+        transaction_time: resolvedTime,
+        paid_by_friend: true,
+        friend_name: friendName || 'Friend',
+      };
+    }
+    return resolvedTime !== tx.transaction_time
+      ? { ...tx, transaction_time: resolvedTime }
+      : tx;
+  });
+  return sortTransactionsNewestFirst(hydrated);
+};
+
+let activeRealtimeUserId: string | null = null;
+let realtimeUnsubscribeTimer: ReturnType<typeof setTimeout> | null = null;
 
 type AccountMetaMap = Record<
   string,
@@ -477,7 +558,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const parsed = JSON.parse(rawCache);
         const month = get().selectedMonth;
         const budgets = parsed.budgets || [];
-        const transactions = sortTransactionsNewestFirst(parsed.transactions || []);
+        const loans: Loan[] = parsed.loans || [];
+        const transactions = hydrateTransactionsWeb(parsed.transactions || [], loans, userId);
         const rawAccounts: Account[] = (parsed.accounts || []).map((a: Account) => ({
           ...a,
           ...(metaMap[a.id] || {}),
@@ -487,7 +569,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           accounts,
           transactions,
           borrows: parsed.borrows || [],
-          loans: parsed.loans || [],
+          loans,
           loanPayments: parsed.loanPayments || [],
           budgets,
           budgetSummaries: computeBudgetSummaries(budgets, transactions, month),
@@ -523,15 +605,30 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         supabase.from('transactions').select('*').eq('user_id', userId).order('date', { ascending: false }).limit(1000),
         supabase.from('budgets').select('*').eq('user_id', userId),
         supabase.from('borrows').select('*').eq('user_id', userId).order('date', { ascending: false }),
-        supabase.from('loans').select('*').eq('user_id', userId).order('date', { ascending: false }),
-        supabase.from('loan_payments').select('*').eq('user_id', userId).order('date', { ascending: false }),
-        supabase.from('monthly_snapshots').select('*').eq('user_id', userId).order('month', { ascending: false }),
+        isSchemaCapabilityMissing(supabase, 'loans')
+          ? Promise.resolve({ data: null, error: null })
+          : supabase.from('loans').select('*').eq('user_id', userId).order('date', { ascending: false }),
+        isSchemaCapabilityMissing(supabase, 'loan_payments')
+          ? Promise.resolve({ data: null, error: null })
+          : supabase.from('loan_payments').select('*').eq('user_id', userId).order('date', { ascending: false }),
+        isSchemaCapabilityMissing(supabase, 'monthly_snapshots')
+          ? Promise.resolve({ data: null, error: null })
+          : supabase.from('monthly_snapshots').select('*').eq('user_id', userId).order('month', { ascending: false }),
         fetchProfilePreferencesSafe(supabase, userId),
         fetchAiOverviewsSafe(supabase, userId),
       ]);
 
       if (accRes.error) throw accRes.error;
       if (txRes.error) throw txRes.error;
+      if (loanRes.error && isSchemaColumnOrTableMissingError(loanRes.error)) {
+        markSchemaCapabilityMissing(supabase, 'loans');
+      }
+      if (payRes.error && isSchemaColumnOrTableMissingError(payRes.error)) {
+        markSchemaCapabilityMissing(supabase, 'loan_payments');
+      }
+      if (snapRes.error && isSchemaColumnOrTableMissingError(snapRes.error)) {
+        markSchemaCapabilityMissing(supabase, 'monthly_snapshots');
+      }
 
       if (profilePrefs) {
         useSettingsStore.getState().applySyncedPreferences(profilePrefs);
@@ -571,10 +668,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
 
       const accounts = sortAccountsByOrder(rawAccounts, orderIds);
-      const transactions = sortTransactionsNewestFirst((txRes.data as Transaction[]) || []);
+      const loans = (!loanRes.error && (loanRes.data as Loan[])) || [];
+      const transactions = hydrateTransactionsWeb((txRes.data as Transaction[]) || [], loans, userId);
       const budgets = (budRes.data as Budget[]) || [];
       const borrows = (borRes.data as Borrow[]) || [];
-      const loans = (!loanRes.error && (loanRes.data as Loan[])) || [];
       const loanPayments = (!payRes.error && (payRes.data as LoanPayment[])) || [];
       const monthlySnapshots = (!snapRes.error && (snapRes.data as MonthlySnapshot[])) || [];
       const month = get().selectedMonth;
@@ -642,11 +739,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
   subscribeRealtime: (userId) => {
     if (!userId) return;
-    try {
-      supabase.removeAllChannels();
-    } catch {
-      /* ignore */
+    if (realtimeUnsubscribeTimer) {
+      clearTimeout(realtimeUnsubscribeTimer);
+      realtimeUnsubscribeTimer = null;
     }
+    const existingCh = get().activeChannel;
+    if (activeRealtimeUserId === userId && existingCh) {
+      return;
+    }
+    if (existingCh) {
+      supabase.removeChannel(existingCh).catch(() => {});
+    }
+    activeRealtimeUserId = userId;
 
     const channel = supabase
       .channel(`web_realtime_${userId}_${Date.now()}`)
@@ -721,13 +825,26 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                   t.category === newTx.category
               );
               next = tempMatch
-                ? sortTransactionsNewestFirst(current.map((t) => (t.id === tempMatch.id ? newTx : t)))
-                : sortTransactionsNewestFirst([newTx, ...current]);
+                ? hydrateTransactionsWeb(
+                    current.map((t) =>
+                      t.id === tempMatch.id
+                        ? {
+                            ...newTx,
+                            transaction_time: newTx.transaction_time ?? tempMatch.transaction_time ?? null,
+                          }
+                        : t
+                    ),
+                    get().loans,
+                    userId
+                  )
+                : hydrateTransactionsWeb([newTx, ...current], get().loans, userId);
             }
           } else if (payload.eventType === 'UPDATE') {
             const updated = payload.new as Transaction;
-            next = sortTransactionsNewestFirst(
-              current.map((t) => (t.id === updated.id ? { ...t, ...updated } : t))
+            next = hydrateTransactionsWeb(
+              current.map((t) => (t.id === updated.id ? { ...t, ...updated } : t)),
+              get().loans,
+              userId
             );
           } else if (payload.eventType === 'DELETE') {
             next = current.filter((t) => t.id !== payload.old.id);
@@ -855,11 +972,16 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   },
 
   unsubscribeRealtime: () => {
-    const ch = get().activeChannel;
-    if (ch) {
-      supabase.removeChannel(ch).catch(() => {});
-    }
-    set({ activeChannel: null });
+    if (realtimeUnsubscribeTimer) clearTimeout(realtimeUnsubscribeTimer);
+    realtimeUnsubscribeTimer = setTimeout(() => {
+      realtimeUnsubscribeTimer = null;
+      activeRealtimeUserId = null;
+      const ch = get().activeChannel;
+      if (ch) {
+        supabase.removeChannel(ch).catch(() => {});
+      }
+      set({ activeChannel: null });
+    }, 150);
   },
 
   triggerCloudSync: async () => {
@@ -1176,11 +1298,24 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     const tempId = `temp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const isPaidByFriend = txData.type === 'expense' && txData.paid_by_friend === true;
+    const cleanFriendName = isPaidByFriend ? (txData.friend_name || 'Friend').trim() || 'Friend' : null;
+    const finalNote = isPaidByFriend && cleanFriendName
+      ? formatPaidByFriendNote(cleanFriendName, txData.note)
+      : txData.note ?? null;
+
     const optimisticTx: Transaction = {
       ...txData,
+      account_id: isPaidByFriend ? null : txData.account_id,
+      note: finalNote,
+      paid_by_friend: isPaidByFriend || undefined,
+      friend_name: cleanFriendName,
       id: tempId,
       created_at: new Date().toISOString(),
     };
+    if (txData.transaction_time && txData.user_id) {
+      saveTxTimeMeta(txData.user_id, tempId, txData.transaction_time);
+    }
 
     const prevTransactions = [...get().transactions];
     const prevAccounts = [...get().accounts];
@@ -1211,42 +1346,70 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         entity: 'transaction',
         action: 'create',
         tempId,
-        payload: { ...txData },
+        payload: {
+          ...txData,
+          account_id: isPaidByFriend ? null : txData.account_id,
+          note: finalNote,
+          ...(isPaidByFriend ? { paid_by_friend: true, friend_name: cleanFriendName } : {}),
+        },
       });
       set({ syncStatus: 'pending_sync' });
       return { success: true };
     }
 
     try {
-      const insertPayload: Record<string, unknown> = {
+      const { data, error } = await insertTransactionSafe(supabase, {
         user_id: txData.user_id,
-        account_id: txData.account_id ?? null,
+        account_id: isPaidByFriend ? null : txData.account_id ?? null,
         type: txData.type,
         amount: txData.amount,
         category: txData.category,
-        note: txData.note ?? null,
+        note: finalNote,
         date: txData.date,
         source: txData.source || 'manual',
-      };
-      if (txData.transaction_time) insertPayload.transaction_time = txData.transaction_time;
-      if (txData.paid_by_friend !== undefined) insertPayload.paid_by_friend = txData.paid_by_friend;
-      if (txData.friend_name !== undefined) insertPayload.friend_name = txData.friend_name;
-
-      const { data, error } = await supabase
-        .from('transactions')
-        .insert(insertPayload)
-        .select()
-        .single();
+        transaction_time: txData.transaction_time ?? null,
+        paid_by_friend: isPaidByFriend || undefined,
+        friend_name: cleanFriendName,
+      });
       if (error) throw error;
 
-      const realTx = data as Transaction;
+      const rawRealTx = data as Transaction;
+      const resolvedTime = rawRealTx.transaction_time ?? txData.transaction_time ?? null;
+      if (resolvedTime) {
+        saveTxTimeMeta(txData.user_id, rawRealTx.id, resolvedTime);
+      }
+
+      if (isPaidByFriend && cleanFriendName && rawRealTx.id && !isSchemaCapabilityMissing(supabase, 'loans')) {
+        await supabase
+          .from('loans')
+          .insert({
+            user_id: txData.user_id,
+            person_name: cleanFriendName,
+            type: 'borrowed',
+            principal: Number(txData.amount),
+            date: txData.date,
+            due_date: null,
+            linked_transaction_id: rawRealTx.id,
+          })
+          .then(({ error: loanErr }) => {
+            if (loanErr && isSchemaColumnOrTableMissingError(loanErr)) {
+              markSchemaCapabilityMissing(supabase, 'loans');
+            }
+          }, () => {});
+      }
+
+      const realTx: Transaction = {
+        ...rawRealTx,
+        transaction_time: resolvedTime,
+        ...(isPaidByFriend ? { paid_by_friend: true, friend_name: cleanFriendName } : {}),
+      };
       set((state) => {
         const exists = state.transactions.some((t) => t.id === realTx.id);
         const mapped = exists
           ? state.transactions.filter((t) => t.id !== tempId)
           : state.transactions.map((t) => (t.id === tempId ? realTx : t));
         return {
-          transactions: sortTransactionsNewestFirst(mapped),
+          transactions: hydrateTransactionsWeb(mapped, state.loans, txData.user_id),
           syncStatus: 'synced',
           lastSyncedAt: new Date().toISOString(),
         };
@@ -1260,7 +1423,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           entity: 'transaction',
           action: 'create',
           tempId,
-          payload: { ...txData },
+          payload: {
+            ...txData,
+            account_id: isPaidByFriend ? null : txData.account_id,
+            note: finalNote,
+            ...(isPaidByFriend ? { paid_by_friend: true, friend_name: cleanFriendName } : {}),
+          },
         });
         set({ syncStatus: 'pending_sync' });
         return { success: true };
@@ -1330,8 +1498,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
-      const { error } = await supabase.from('transactions').update(dbUpdates).eq('id', transactionId);
+      const { error } = await updateTransactionSafe(supabase, transactionId, dbUpdates);
       if (error) throw error;
+      if (updates.transaction_time && oldTx.user_id) {
+        saveTxTimeMeta(oldTx.user_id, transactionId, updates.transaction_time);
+      }
       await get().fetchInitialData(oldTx.user_id);
       return { success: true };
     } catch (err: unknown) {

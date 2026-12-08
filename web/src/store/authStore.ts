@@ -21,6 +21,16 @@ interface AuthState {
   clearError: () => void;
 }
 
+let lastBootstrappedUserId: string | null = null;
+let authListenerSubscription: { unsubscribe: () => void } | null = null;
+
+const bootstrapUserModules = (userId: string) => {
+  if (lastBootstrappedUserId === userId) return;
+  lastBootstrappedUserId = userId;
+  useSettingsStore.getState().fetchGeminiApiKey(userId).catch(() => {});
+  useMerchantRulesStore.getState().loadRules(userId).catch(() => {});
+};
+
 export const useAuthStore = create<AuthState>((set) => ({
   session: null,
   user: null,
@@ -37,20 +47,24 @@ export const useAuthStore = create<AuthState>((set) => ({
       }
       set({ session: data.session, user: data.session?.user ?? null, isLoading: false });
       if (data.session?.user) {
-        useSettingsStore.getState().fetchGeminiApiKey(data.session.user.id).catch(() => {});
-        useMerchantRulesStore.getState().loadRules(data.session.user.id).catch(() => {});
+        bootstrapUserModules(data.session.user.id);
       }
 
-      supabase.auth.onAuthStateChange((_event, session) => {
+      if (authListenerSubscription) {
+        authListenerSubscription.unsubscribe();
+        authListenerSubscription = null;
+      }
+      const { data: listenerData } = supabase.auth.onAuthStateChange((_event, session) => {
         set({ session, user: session?.user ?? null });
         if (session?.user) {
-          useSettingsStore.getState().fetchGeminiApiKey(session.user.id).catch(() => {});
-          useMerchantRulesStore.getState().loadRules(session.user.id).catch(() => {});
+          bootstrapUserModules(session.user.id);
         } else {
+          lastBootstrappedUserId = null;
           useSettingsStore.getState().resetForSignOut();
           useMerchantRulesStore.getState().resetForSignOut();
         }
       });
+      authListenerSubscription = listenerData.subscription;
     } catch (err: unknown) {
       set({ session: null, user: null, isLoading: false, error: getErrorMessage(err, 'Auth error') });
     }
@@ -135,6 +149,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     set({ isLoading: true });
     try {
       await supabase.auth.signOut();
+      lastBootstrappedUserId = null;
       useSettingsStore.getState().resetForSignOut();
       useMerchantRulesStore.getState().resetForSignOut();
     } finally {

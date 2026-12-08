@@ -1,6 +1,11 @@
 // web/src/store/merchantRulesStore.ts
 import { create } from 'zustand';
 import { supabase } from '../services/supabase';
+import {
+  isSchemaCapabilityMissing,
+  isSchemaColumnOrTableMissingError,
+  markSchemaCapabilityMissing,
+} from '@shared/utils/supabaseSync';
 import type { LearnedMerchantRule, TransactionType } from '@shared/types/database';
 
 const getRulesKey = (userId?: string | null) => `@merchant_rules_${userId || 'default'}_v1`;
@@ -27,12 +32,21 @@ export const useMerchantRulesStore = create<MerchantRulesState>((set, get) => ({
         set({ rules: JSON.parse(cached) });
       }
       set({ isLoading: true });
+      if (isSchemaCapabilityMissing(supabase, 'user_merchant_rules')) {
+        set({ isLoading: false });
+        return;
+      }
       const { data, error } = await supabase
         .from('user_merchant_rules')
         .select('*')
         .eq('user_id', userId)
         .order('usage_count', { ascending: false });
-      if (!error && data) {
+      if (error) {
+        if (isSchemaColumnOrTableMissingError(error)) {
+          markSchemaCapabilityMissing(supabase, 'user_merchant_rules');
+        }
+        set({ isLoading: false });
+      } else if (data) {
         localStorage.setItem(getRulesKey(userId), JSON.stringify(data));
         set({ rules: data as LearnedMerchantRule[], isLoading: false });
       } else {
@@ -63,8 +77,10 @@ export const useMerchantRulesStore = create<MerchantRulesState>((set, get) => ({
     set({ rules: nextRules });
     localStorage.setItem(getRulesKey(userId), JSON.stringify(nextRules));
 
+    if (isSchemaCapabilityMissing(supabase, 'user_merchant_rules')) return;
+
     try {
-      await supabase.from('user_merchant_rules').upsert(
+      const { error } = await supabase.from('user_merchant_rules').upsert(
         {
           user_id: userId,
           merchant_name: cleanMerchant,
@@ -77,6 +93,9 @@ export const useMerchantRulesStore = create<MerchantRulesState>((set, get) => ({
         },
         { onConflict: 'user_id,merchant_name' }
       );
+      if (error && isSchemaColumnOrTableMissingError(error)) {
+        markSchemaCapabilityMissing(supabase, 'user_merchant_rules');
+      }
     } catch {
       // non-fatal offline
     }
@@ -97,12 +116,16 @@ export const useMerchantRulesStore = create<MerchantRulesState>((set, get) => ({
     set({ rules: nextRules });
     if (uid) {
       localStorage.setItem(getRulesKey(uid), JSON.stringify(nextRules));
+      if (isSchemaCapabilityMissing(supabase, 'user_merchant_rules')) return;
       try {
-        await supabase
+        const { error } = await supabase
           .from('user_merchant_rules')
           .update({ category: cleanNew, updated_at: new Date().toISOString() })
           .eq('user_id', uid)
           .ilike('category', oldCategory.trim());
+        if (error && isSchemaColumnOrTableMissingError(error)) {
+          markSchemaCapabilityMissing(supabase, 'user_merchant_rules');
+        }
       } catch {
         // non-fatal offline
       }
@@ -113,8 +136,12 @@ export const useMerchantRulesStore = create<MerchantRulesState>((set, get) => ({
     const next = get().rules.filter((r) => r.id !== ruleId);
     set({ rules: next });
     localStorage.setItem(getRulesKey(userId), JSON.stringify(next));
+    if (isSchemaCapabilityMissing(supabase, 'user_merchant_rules')) return;
     try {
-      await supabase.from('user_merchant_rules').delete().eq('id', ruleId);
+      const { error } = await supabase.from('user_merchant_rules').delete().eq('id', ruleId);
+      if (error && isSchemaColumnOrTableMissingError(error)) {
+        markSchemaCapabilityMissing(supabase, 'user_merchant_rules');
+      }
     } catch {
       // non-fatal
     }

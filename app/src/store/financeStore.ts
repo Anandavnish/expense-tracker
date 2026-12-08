@@ -6,7 +6,6 @@ import {
   Account,
   Transaction,
   TransactionType,
-  TransactionSource,
   Borrow,
   BorrowStatus,
   BorrowType,
@@ -34,11 +33,14 @@ import { sortTransactionsNewestFirst } from '../utils/transactionSort';
 import {
   insertAccountSafe,
   updateAccountSafe,
+  insertTransactionSafe,
+  updateTransactionSafe,
   fetchProfilePreferencesSafe,
   patchProfilePreferencesSafe,
   fetchAiOverviewsSafe,
   upsertAiOverviewSafe,
   mergeAccountMetadataPreferRemote,
+  isSchemaCapabilityMissing,
   SyncedAiOverviewEntry,
 } from '../utils/supabaseSync';
 
@@ -1870,11 +1872,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           .select('*')
           .eq('user_id', userId)
           .eq('month', month),
-        supabase
-          .from('monthly_snapshots')
-          .select('*')
-          .eq('user_id', userId)
-          .order('month', { ascending: false }),
+        isSchemaCapabilityMissing(supabase, 'monthly_snapshots')
+          ? Promise.resolve({ data: null, error: null })
+          : supabase
+              .from('monthly_snapshots')
+              .select('*')
+              .eq('user_id', userId)
+              .order('month', { ascending: false }),
         AsyncStorage.getItem(getAccountOrderKey(userId)),
         AsyncStorage.getItem(getCategoriesKey(userId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(userId)),
@@ -2497,8 +2501,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
-      let insertSource = txData.source;
-      const baseInsertPayload: Record<string, any> = {
+      const { data, error } = await insertTransactionSafe(supabase, {
         user_id: txData.user_id,
         account_id: txData.account_id,
         type: txData.type,
@@ -2506,59 +2509,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         category: txData.category,
         note: txData.note,
         date: txData.date,
-        source: insertSource,
-      };
-      if (txData.transaction_time) {
-        baseInsertPayload.transaction_time = txData.transaction_time;
-      }
-
-      let { data, error } = await supabase
-        .from('transactions')
-        .insert(baseInsertPayload)
-        .select()
-        .single();
-
-      // Graceful fallback if remote DB hasn't added transaction_time column yet or restricts source
-      if (
-        error &&
-        (error.message?.includes('transaction_time') ||
-          error.code === 'PGRST204' ||
-          error.code === '42703' ||
-          error.message?.includes('transactions_source_check') ||
-          error.code === '23514')
-      ) {
-        const fallbackSource: TransactionSource =
-          error.message?.includes('transactions_source_check') || error.code === '23514'
-            ? insertSource === 'screenshot'
-              ? 'screenshot'
-              : 'manual'
-            : insertSource;
-        const fallbackPayload: Record<string, any> = {
-          user_id: txData.user_id,
-          account_id: txData.account_id,
-          type: txData.type,
-          amount: txData.amount,
-          category: txData.category,
-          note: txData.note,
-          date: txData.date,
-          source: fallbackSource,
-        };
-        if (
-          txData.transaction_time &&
-          !error.message?.includes('transaction_time') &&
-          error.code !== 'PGRST204' &&
-          error.code !== '42703'
-        ) {
-          fallbackPayload.transaction_time = txData.transaction_time;
-        }
-        const retryResult = await supabase
-          .from('transactions')
-          .insert(fallbackPayload)
-          .select()
-          .single();
-        data = retryResult.data;
-        error = retryResult.error;
-      }
+        source: txData.source,
+        transaction_time: txData.transaction_time,
+        paid_by_friend: txData.paid_by_friend,
+        friend_name: txData.friend_name,
+      });
 
       if (error) throw error;
 
@@ -2747,7 +2702,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
-      const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source'];
+      const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
       const dbUpdates: Record<string, any> = {};
       for (const field of validTxDbFields) {
         if (field in updates) {
@@ -2755,24 +2710,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         }
       }
 
-      let { data, error } = await supabase
-        .from('transactions')
-        .update(dbUpdates)
-        .eq('id', transactionId)
-        .select()
-        .single();
-
-      if (error && (error.message?.includes('transactions_source_check') || error.code === '23514') && dbUpdates.source) {
-        dbUpdates.source = dbUpdates.source === 'screenshot' ? 'screenshot' : 'manual';
-        const retryResult = await supabase
-          .from('transactions')
-          .update(dbUpdates)
-          .eq('id', transactionId)
-          .select()
-          .single();
-        data = retryResult.data;
-        error = retryResult.error;
-      }
+      const { data, error } = await updateTransactionSafe(supabase, transactionId, dbUpdates, {
+        returnRow: true,
+      });
 
       if (error) throw error;
 

@@ -49,11 +49,15 @@ const {
 const {
   insertAccountSafe,
   updateAccountSafe,
+  insertTransactionSafe,
+  updateTransactionSafe,
   patchProfilePreferencesSafe,
   fetchAiOverviewsSafe,
   upsertAiOverviewSafe,
   mergeAccountMetadataPreferRemote,
   isSchemaColumnOrTableMissingError,
+  isSchemaCapabilityMissing,
+  resetSchemaCapabilitiesCache,
 } = await import('./src/utils/supabaseSync.ts');
 
 const { THEME_STYLES, getContrastTextColor } = await import('./src/theme/tokens.ts');
@@ -462,6 +466,115 @@ const mergedAcc = mergeAccountMetadataPreferRemote(
 );
 assert.equal(mergedAcc.bank_preset, 'HDFC');
 assert.equal(mergedAcc.custom_color, null);
+
+// Regression test: insertTransactionSafe + updateTransactionSafe with missing optional columns + source constraint + session capability cache
+const txAttemptLogs = [];
+const mockTxClient = {
+  from(table) {
+    return {
+      insert(payload) {
+        txAttemptLogs.push({ table, op: 'insert', payload });
+        return {
+          select() {
+            return {
+              single: async () => {
+                if ('friend_name' in payload) {
+                  return { data: null, error: { code: 'PGRST204', message: "Could not find the 'friend_name' column of 'transactions' in the schema cache" } };
+                }
+                if ('paid_by_friend' in payload) {
+                  return { data: null, error: { code: 'PGRST204', message: "Could not find the 'paid_by_friend' column of 'transactions' in the schema cache" } };
+                }
+                if ('transaction_time' in payload) {
+                  return { data: null, error: { code: 'PGRST204', message: "Could not find the 'transaction_time' column of 'transactions' in the schema cache" } };
+                }
+                if (payload.source === 'sms') {
+                  return { data: null, error: { code: '23514', message: 'violates check constraint "transactions_source_check"' } };
+                }
+                return { data: { id: 'tx_saved_1', ...payload }, error: null };
+              },
+            };
+          },
+        };
+      },
+      update(payload) {
+        txAttemptLogs.push({ table, op: 'update', payload });
+        return {
+          eq: () => ({
+            select: () => ({
+              single: async () => {
+                if ('transaction_time' in payload) {
+                  return { data: null, error: { code: 'PGRST204', message: "Could not find the 'transaction_time' column of 'transactions'" } };
+                }
+                return { data: { id: 'tx_saved_1', ...payload }, error: null };
+              },
+            }),
+          }),
+        };
+      },
+      select() {
+        txAttemptLogs.push({ table, op: 'select' });
+        return {
+          eq: async () => ({ data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.ai_overviews' in the schema cache" } }),
+        };
+      },
+    };
+  },
+};
+
+// First friend-paid SMS insert probes & strips unsupported columns cleanly
+const txRes1 = await insertTransactionSafe(mockTxClient, {
+  user_id: 'u1',
+  account_id: null,
+  type: 'expense',
+  amount: 25,
+  category: 'Food',
+  note: '[Paid by Rahul] Tea',
+  date: '2026-12-08',
+  source: 'sms',
+  transaction_time: '18:30:00',
+  paid_by_friend: true,
+  friend_name: 'Rahul',
+});
+assert.equal(txRes1.error, null);
+assert.equal(txRes1.data.id, 'tx_saved_1');
+assert.equal(txRes1.data.source, 'manual');
+assert.equal(isSchemaCapabilityMissing(mockTxClient, 'transactions.friend_name'), true);
+assert.equal(isSchemaCapabilityMissing(mockTxClient, 'transactions.transaction_time'), true);
+assert.equal(isSchemaCapabilityMissing(mockTxClient, 'transactions.source_sms'), true);
+
+// Second insert with cached missing capabilities should succeed in a single insert attempt!
+const beforeCount = txAttemptLogs.filter((x) => x.op === 'insert').length;
+const txRes2 = await insertTransactionSafe(mockTxClient, {
+  user_id: 'u1',
+  account_id: 'acc1',
+  type: 'expense',
+  amount: 40,
+  category: 'Food',
+  note: 'Snacks',
+  date: '2026-12-08',
+  source: 'sms',
+  transaction_time: '19:00:00',
+  paid_by_friend: false,
+  friend_name: null,
+});
+assert.equal(txRes2.error, null);
+assert.equal(txAttemptLogs.filter((x) => x.op === 'insert').length, beforeCount + 1);
+
+const txUpdRes = await updateTransactionSafe(mockTxClient, 'tx_saved_1', {
+  amount: 50,
+  transaction_time: '19:15:00',
+}, { returnRow: true });
+assert.equal(txUpdRes.error, null);
+assert.equal(txUpdRes.data.amount, 50);
+
+// Missing table check caches after first 404/PGRST205
+await fetchAiOverviewsSafe(mockTxClient, 'u1');
+await fetchAiOverviewsSafe(mockTxClient, 'u1');
+assert.equal(txAttemptLogs.filter((x) => x.op === 'select').length, 1);
+resetSchemaCapabilitiesCache(mockTxClient);
+await fetchAiOverviewsSafe(mockTxClient, 'u1');
+assert.equal(txAttemptLogs.filter((x) => x.op === 'select').length, 2);
+
 console.log('✅ Test 4 Passed: Schema-safe Supabase fallbacks, deep merges & Realtime precedence verified');
 
 // 5. WCAG contrast verification across all 6 Theme Styles (Dark + Light)

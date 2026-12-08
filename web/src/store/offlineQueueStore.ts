@@ -1,7 +1,13 @@
 // web/src/store/offlineQueueStore.ts
 import { create } from 'zustand';
 import { supabase } from '../services/supabase';
-import { insertAccountSafe, updateAccountSafe } from '@shared/utils/supabaseSync';
+import {
+  insertAccountSafe,
+  updateAccountSafe,
+  insertTransactionSafe,
+  updateTransactionSafe,
+  isSchemaCapabilityMissing,
+} from '@shared/utils/supabaseSync';
 import type { Account } from '@shared/types/database';
 import { getErrorMessage } from '../utils/errors';
 
@@ -174,38 +180,51 @@ const executeQueueItem = async (
 
     case 'transaction': {
       if (item.action === 'create') {
-        const insertPayload: Record<string, unknown> = {
-          user_id: payload.user_id,
-          account_id: payload.account_id ?? null,
-          type: payload.type,
-          amount: payload.amount,
-          category: payload.category,
-          note: payload.note ?? null,
-          date: payload.date,
-          source: payload.source || 'manual',
-        };
-        if (payload.transaction_time) {
-          insertPayload.transaction_time = payload.transaction_time;
+        const cleanFriend =
+          payload.paid_by_friend && typeof payload.friend_name === 'string' && payload.friend_name.trim()
+            ? payload.friend_name.trim()
+            : 'Friend';
+        let finalNote = (payload.note as string | null | undefined) ?? null;
+        if (payload.paid_by_friend === true) {
+          const prefix = `[Paid by ${cleanFriend}]`;
+          finalNote = finalNote
+            ? /^\[Paid by /i.test(finalNote)
+              ? finalNote
+              : `${prefix} ${finalNote}`
+            : prefix;
         }
-        if (payload.paid_by_friend !== undefined) {
-          insertPayload.paid_by_friend = payload.paid_by_friend;
-        }
-        if (payload.friend_name !== undefined) {
-          insertPayload.friend_name = payload.friend_name;
-        }
-        const { data, error } = await supabase
-          .from('transactions')
-          .insert(insertPayload)
-          .select()
-          .single();
+        const { data, error } = await insertTransactionSafe(supabase, {
+          user_id: String(payload.user_id),
+          account_id: (payload.account_id as string | null | undefined) ?? null,
+          type: String(payload.type),
+          amount: Number(payload.amount),
+          category: String(payload.category),
+          note: finalNote,
+          date: String(payload.date),
+          source: (payload.source as string | null | undefined) || 'manual',
+          transaction_time: (payload.transaction_time as string | null | undefined) ?? null,
+          paid_by_friend: payload.paid_by_friend === true ? true : undefined,
+          friend_name: payload.paid_by_friend === true ? cleanFriend : undefined,
+        });
         if (error) throw error;
+        if (payload.paid_by_friend === true && data?.id && !isSchemaCapabilityMissing(supabase, 'loans')) {
+          await supabase
+            .from('loans')
+            .insert({
+              user_id: payload.user_id,
+              person_name: cleanFriend,
+              type: 'borrowed',
+              principal: Number(payload.amount),
+              date: payload.date,
+              due_date: null,
+              linked_transaction_id: data.id,
+            })
+            .then(() => {}, () => {});
+        }
         return { realRow: data };
       }
       if (item.action === 'update' && resolvedTargetId) {
-        const { error } = await supabase
-          .from('transactions')
-          .update(payload)
-          .eq('id', resolvedTargetId);
+        const { error } = await updateTransactionSafe(supabase, resolvedTargetId, payload);
         if (error) throw error;
         return {};
       }

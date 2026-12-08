@@ -9,6 +9,31 @@ export type SupabaseLikeClient = {
   from: (relation: any) => any;
 };
 
+const missingSchemaByClient = new WeakMap<object, Set<string>>();
+
+function getClientMissingSet(supabase: SupabaseLikeClient): Set<string> {
+  let set = missingSchemaByClient.get(supabase);
+  if (!set) {
+    set = new Set<string>();
+    missingSchemaByClient.set(supabase, set);
+  }
+  return set;
+}
+
+export function isSchemaCapabilityMissing(supabase: SupabaseLikeClient, key: string): boolean {
+  return getClientMissingSet(supabase).has(key);
+}
+
+export function markSchemaCapabilityMissing(supabase: SupabaseLikeClient, key: string): void {
+  getClientMissingSet(supabase).add(key);
+}
+
+export function resetSchemaCapabilitiesCache(supabase?: SupabaseLikeClient): void {
+  if (supabase) {
+    missingSchemaByClient.delete(supabase);
+  }
+}
+
 export function isSchemaColumnOrTableMissingError(err: any): boolean {
   if (!err) return false;
   const code = String(err.code || '');
@@ -22,6 +47,178 @@ export function isSchemaColumnOrTableMissingError(err: any): boolean {
     msg.includes('could not find the') ||
     msg.includes('column')
   );
+}
+
+const OPTIONAL_TX_COLUMNS = ['transaction_time', 'paid_by_friend', 'friend_name'] as const;
+
+function stripUnsupportedTxColumnsFromError(
+  supabase: SupabaseLikeClient,
+  payload: Record<string, any>,
+  error: any
+): boolean {
+  let changed = false;
+  const code = String(error?.code || '');
+  const msg = String(error?.message || error?.details || error?.hint || '').toLowerCase();
+
+  if (code === '23514' || msg.includes('transactions_source_check')) {
+    markSchemaCapabilityMissing(supabase, 'transactions.source_sms');
+    if (payload.source && payload.source !== 'manual' && payload.source !== 'screenshot') {
+      payload.source = 'manual';
+      changed = true;
+    }
+  }
+
+  if (isSchemaColumnOrTableMissingError(error)) {
+    let matchedSpecific = false;
+    for (const col of OPTIONAL_TX_COLUMNS) {
+      if (msg.includes(col)) {
+        markSchemaCapabilityMissing(supabase, `transactions.${col}`);
+        if (col in payload) {
+          delete payload[col];
+          changed = true;
+        }
+        matchedSpecific = true;
+      }
+    }
+    if (!matchedSpecific) {
+      for (const col of OPTIONAL_TX_COLUMNS) {
+        markSchemaCapabilityMissing(supabase, `transactions.${col}`);
+        if (col in payload) {
+          delete payload[col];
+          changed = true;
+        }
+      }
+    }
+  }
+
+  return changed;
+}
+
+export async function insertTransactionSafe(
+  supabase: SupabaseLikeClient,
+  txData: {
+    user_id: string;
+    account_id?: string | null;
+    type: string;
+    amount: number;
+    category: string;
+    note?: string | null;
+    date: string;
+    source?: string | null;
+    transaction_time?: string | null;
+    paid_by_friend?: boolean | null;
+    friend_name?: string | null;
+  }
+) {
+  const rawSource = txData.source || 'manual';
+  const safeSource =
+    isSchemaCapabilityMissing(supabase, 'transactions.source_sms') &&
+    rawSource !== 'manual' &&
+    rawSource !== 'screenshot'
+      ? 'manual'
+      : rawSource;
+
+  const payload: Record<string, any> = {
+    user_id: txData.user_id,
+    account_id: txData.account_id ?? null,
+    type: txData.type,
+    amount: txData.amount,
+    category: txData.category,
+    note: txData.note ?? null,
+    date: txData.date,
+    source: safeSource,
+  };
+
+  if (txData.transaction_time && !isSchemaCapabilityMissing(supabase, 'transactions.transaction_time')) {
+    payload.transaction_time = txData.transaction_time;
+  }
+  if (txData.paid_by_friend === true) {
+    if (!isSchemaCapabilityMissing(supabase, 'transactions.paid_by_friend')) {
+      payload.paid_by_friend = true;
+    }
+    if (txData.friend_name && !isSchemaCapabilityMissing(supabase, 'transactions.friend_name')) {
+      payload.friend_name = txData.friend_name;
+    }
+  }
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await supabase.from('transactions').insert({ ...payload }).select().single();
+    if (!res.error) return res;
+    if (!stripUnsupportedTxColumnsFromError(supabase, payload, res.error)) {
+      return res;
+    }
+  }
+  return supabase.from('transactions').insert({ ...payload }).select().single();
+}
+
+export async function updateTransactionSafe(
+  supabase: SupabaseLikeClient,
+  transactionId: string,
+  updates: Record<string, any>,
+  options?: { returnRow?: boolean }
+) {
+  const allowedFields = [
+    'account_id',
+    'type',
+    'amount',
+    'category',
+    'note',
+    'date',
+    'source',
+    'transaction_time',
+    'paid_by_friend',
+    'friend_name',
+  ];
+  const payload: Record<string, any> = {};
+  for (const field of allowedFields) {
+    if (!(field in updates)) continue;
+    if (
+      (field === 'transaction_time' || field === 'paid_by_friend' || field === 'friend_name') &&
+      isSchemaCapabilityMissing(supabase, `transactions.${field}`)
+    ) {
+      continue;
+    }
+    if (field === 'paid_by_friend' && updates[field] !== true && updates[field] === false) {
+      // Only send paid_by_friend if explicitly supported or true; avoid failing older schemas
+      if (isSchemaCapabilityMissing(supabase, 'transactions.paid_by_friend')) continue;
+    }
+    if (field === 'friend_name' && updates[field] == null) {
+      continue;
+    }
+    payload[field] = updates[field];
+  }
+  if (
+    payload.source &&
+    isSchemaCapabilityMissing(supabase, 'transactions.source_sms') &&
+    payload.source !== 'manual' &&
+    payload.source !== 'screenshot'
+  ) {
+    payload.source = 'manual';
+  }
+
+  if (Object.keys(payload).length === 0) {
+    return { data: null, error: null };
+  }
+
+  const runUpdate = async (body: Record<string, any>) => {
+    const q = supabase.from('transactions').update({ ...body }).eq('id', transactionId);
+    if (options?.returnRow) {
+      return q.select().single();
+    }
+    return q;
+  };
+
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await runUpdate(payload);
+    if (!res.error) return res;
+    if (!stripUnsupportedTxColumnsFromError(supabase, payload, res.error)) {
+      return res;
+    }
+    if (Object.keys(payload).length === 0) {
+      return { data: null, error: null };
+    }
+  }
+  return runUpdate(payload);
 }
 
 export async function insertAccountSafe(
@@ -168,6 +365,9 @@ export async function fetchProfilePreferencesSafeWithStatus(
   supabase: SupabaseLikeClient,
   userId: string
 ): Promise<{ prefs: UserPreferences | null; safeToPatch: boolean }> {
+  if (isSchemaCapabilityMissing(supabase, 'profiles.preferences')) {
+    return { prefs: null, safeToPatch: false };
+  }
   try {
     const { data, error } = await supabase
       .from('profiles')
@@ -175,6 +375,9 @@ export async function fetchProfilePreferencesSafeWithStatus(
       .eq('id', userId)
       .maybeSingle();
     if (error) {
+      if (isSchemaColumnOrTableMissingError(error)) {
+        markSchemaCapabilityMissing(supabase, 'profiles.preferences');
+      }
       // If column or table doesn't exist yet, patch is a no-op; if transient error, do NOT clobber!
       return { prefs: null, safeToPatch: false };
     }
@@ -258,12 +461,21 @@ export async function fetchAiOverviewsSafe(
   supabase: SupabaseLikeClient,
   userId: string
 ): Promise<Record<string, SyncedAiOverviewEntry>> {
+  if (isSchemaCapabilityMissing(supabase, 'ai_overviews')) {
+    return {};
+  }
   try {
     const { data, error } = await supabase
       .from('ai_overviews')
       .select('month, content, generated_at')
       .eq('user_id', userId);
-    if (error || !data) return {};
+    if (error) {
+      if (isSchemaColumnOrTableMissingError(error)) {
+        markSchemaCapabilityMissing(supabase, 'ai_overviews');
+      }
+      return {};
+    }
+    if (!data) return {};
     const map: Record<string, SyncedAiOverviewEntry> = {};
     for (const row of data as any[]) {
       if (row.month && row.content) {
@@ -286,6 +498,9 @@ export async function upsertAiOverviewSafe(
   content: string,
   generatedAt: string
 ): Promise<boolean> {
+  if (isSchemaCapabilityMissing(supabase, 'ai_overviews')) {
+    return false;
+  }
   try {
     const { error } = await supabase
       .from('ai_overviews')
@@ -299,6 +514,9 @@ export async function upsertAiOverviewSafe(
         },
         { onConflict: 'user_id,month' }
       );
+    if (error && isSchemaColumnOrTableMissingError(error)) {
+      markSchemaCapabilityMissing(supabase, 'ai_overviews');
+    }
     return !error;
   } catch {
     return false;

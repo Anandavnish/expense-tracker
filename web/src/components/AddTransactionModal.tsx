@@ -185,9 +185,11 @@ const AddTransactionDialog: React.FC<{
           return;
         }
       } else {
+        const isFriendExpense = type === 'expense' && paidByFriend;
+        const cleanFriendName = isFriendExpense ? friendName.trim() || 'Friend' : null;
         const res = await addTransactionOptimistic({
           user_id: user.id,
-          account_id: paidByFriend ? null : activeAccountId || null,
+          account_id: isFriendExpense ? null : activeAccountId || null,
           type,
           amount: numAmount,
           category: finalCategory,
@@ -195,8 +197,9 @@ const AddTransactionDialog: React.FC<{
           date,
           transaction_time: time ? (time.length === 5 ? `${time}:00` : time) : null,
           source: smsText.trim() ? 'sms' : 'manual',
-          paid_by_friend: paidByFriend,
-          friend_name: paidByFriend ? friendName.trim() || 'Friend' : null,
+          ...(isFriendExpense
+            ? { paid_by_friend: true, friend_name: cleanFriendName }
+            : {}),
         });
         if (!res.success) {
           setError(res.error || 'Failed to save transaction');

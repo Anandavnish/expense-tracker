@@ -2,7 +2,13 @@
 import { create } from 'zustand';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../services/supabase';
-import { insertAccountSafe, updateAccountSafe } from '../utils/supabaseSync';
+import {
+  insertAccountSafe,
+  updateAccountSafe,
+  insertTransactionSafe,
+  updateTransactionSafe,
+  isSchemaCapabilityMissing,
+} from '../utils/supabaseSync';
 
 export type OfflineEntity =
   | 'transaction'
@@ -194,38 +200,51 @@ const executeQueueItem = async (
 
     case 'transaction': {
       if (item.action === 'create') {
-        const insertPayload: Record<string, any> = {
+        const cleanFriend =
+          payload.paid_by_friend && typeof payload.friend_name === 'string' && payload.friend_name.trim()
+            ? payload.friend_name.trim()
+            : 'Friend';
+        let finalNote = payload.note ?? null;
+        if (payload.paid_by_friend === true) {
+          const prefix = `[Paid by ${cleanFriend}]`;
+          finalNote = finalNote
+            ? /^\[Paid by /i.test(String(finalNote))
+              ? finalNote
+              : `${prefix} ${finalNote}`
+            : prefix;
+        }
+        const { data, error } = await insertTransactionSafe(supabase, {
           user_id: payload.user_id,
           account_id: payload.account_id ?? null,
           type: payload.type,
           amount: payload.amount,
           category: payload.category,
-          note: payload.note ?? null,
+          note: finalNote,
           date: payload.date,
           source: payload.source || 'manual',
-        };
-        if (payload.transaction_time) {
-          insertPayload.transaction_time = payload.transaction_time;
-        }
-        if (payload.paid_by_friend !== undefined) {
-          insertPayload.paid_by_friend = payload.paid_by_friend;
-        }
-        if (payload.friend_name !== undefined) {
-          insertPayload.friend_name = payload.friend_name;
-        }
-        const { data, error } = await supabase
-          .from('transactions')
-          .insert(insertPayload)
-          .select()
-          .single();
+          transaction_time: payload.transaction_time ?? null,
+          paid_by_friend: payload.paid_by_friend === true ? true : undefined,
+          friend_name: payload.paid_by_friend === true ? cleanFriend : undefined,
+        });
         if (error) throw error;
+        if (payload.paid_by_friend === true && data?.id && !isSchemaCapabilityMissing(supabase, 'loans')) {
+          await supabase
+            .from('loans')
+            .insert({
+              user_id: payload.user_id,
+              person_name: cleanFriend,
+              type: 'borrowed',
+              principal: Number(payload.amount),
+              date: payload.date,
+              due_date: null,
+              linked_transaction_id: data.id,
+            })
+            .then(() => {}, () => {});
+        }
         return { realRow: data };
       }
       if (item.action === 'update' && resolvedTargetId) {
-        const { error } = await supabase
-          .from('transactions')
-          .update(payload)
-          .eq('id', resolvedTargetId);
+        const { error } = await updateTransactionSafe(supabase, resolvedTargetId, payload);
         if (error) throw error;
         return {};
       }
