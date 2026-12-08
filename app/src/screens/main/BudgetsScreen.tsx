@@ -478,7 +478,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
   };
 
   const getStatusColor = (pct: number) => {
-    if (pct >= 100) return colors.alert;
+    if (pct >= 100) return colors.warning;
     if (pct >= 80) return colors.warning;
     return accent.hex;
   };
@@ -623,13 +623,13 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                   style={[
                     styles.cardDeletePill,
                     {
-                      borderColor: colors.alert + '40',
-                      backgroundColor: colors.alertMuted,
+                      borderColor: colors.border,
+                      backgroundColor: colors.surfaceLight,
                     },
                   ]}
                   hitSlop={{ top: 8, bottom: 8, left: 6, right: 8 }}
                 >
-                  <Ionicons name="trash-outline" size={13} color={colors.alert} />
+                  <Ionicons name="trash-outline" size={13} color={colors.textSecondary} />
                 </TouchableOpacity>
               </View>
             ) : totalBudgetLimit > 0 ? null : (
@@ -673,7 +673,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                     {
                       backgroundColor:
                         overallPct >= 100
-                          ? colors.alertMuted
+                          ? colors.warningMuted
                           : overallPct >= 80
                           ? colors.warningMuted
                           : accent.muted,
@@ -686,7 +686,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                       {
                         color:
                           overallPct >= 100
-                            ? colors.alert
+                            ? colors.warning
                             : overallPct >= 80
                             ? colors.warning
                             : accent.hex,
@@ -737,7 +737,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                         color:
                           totalBudgetLimit - totalSpent >= 0
                             ? accent.hex
-                            : colors.alert,
+                            : colors.warning,
                       },
                     ]}
                   >
@@ -1298,13 +1298,13 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                         style={[
                           styles.cardDeletePill,
                           {
-                            borderColor: colors.alert + '40',
-                            backgroundColor: colors.alertMuted,
+                            borderColor: colors.border,
+                            backgroundColor: colors.surfaceLight,
                           },
                         ]}
                         hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
                       >
-                        <Ionicons name="trash-outline" size={11} color={colors.alert} />
+                        <Ionicons name="trash-outline" size={11} color={colors.textSecondary} />
                       </TouchableOpacity>
                     </View>
                   </View>
@@ -1328,7 +1328,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                         color:
                           Number(catSummary.remaining) >= 0
                             ? accent.hex
-                            : colors.alert,
+                            : colors.warning,
                       },
                     ]}
                   >

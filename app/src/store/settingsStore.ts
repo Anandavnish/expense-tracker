@@ -15,6 +15,8 @@ import {
   buildThemeTokens,
 } from '../theme/tokens';
 import { supabase } from '../services/supabase';
+import { patchProfilePreferencesSafe } from '../utils/supabaseSync';
+import type { UserPreferences } from '../types/database';
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 
@@ -131,6 +133,7 @@ interface SettingsState {
   setMaterial3Theme: (m3Theme: Material3Theme) => void;
   setAccent: (accent: AccentColor) => Promise<void>;
   setShowAiOverviewOnDashboard: (show: boolean) => Promise<void>;
+  applySyncedPreferences: (prefs?: UserPreferences | null) => void;
   fetchGeminiApiKey: (userId?: string) => Promise<string | null>;
   saveGeminiApiKey: (key: string, userId?: string) => Promise<{ success: boolean; error?: string }>;
   removeGeminiApiKey: (userId?: string) => Promise<{ success: boolean; error?: string }>;
@@ -242,6 +245,55 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     setShowAiOverviewOnDashboard: async (show: boolean) => {
       set({ showAiOverviewOnDashboard: show });
       await AsyncStorage.setItem(SHOW_AI_OVERVIEW_STORAGE_KEY, String(show)).catch(() => {});
+      supabase.auth.getUser().then(({ data }) => {
+        if (data.user?.id) {
+          patchProfilePreferencesSafe(supabase, data.user.id, { show_ai_overview: show }).catch(() => {});
+        }
+      }).catch(() => {});
+    },
+
+    applySyncedPreferences: (prefs?: UserPreferences | null) => {
+      if (!prefs || typeof prefs !== 'object') return;
+      if (typeof prefs.show_ai_overview === 'boolean' && prefs.show_ai_overview !== get().showAiOverviewOnDashboard) {
+        set({ showAiOverviewOnDashboard: prefs.show_ai_overview });
+        AsyncStorage.setItem(SHOW_AI_OVERVIEW_STORAGE_KEY, String(prefs.show_ai_overview)).catch(() => {});
+      }
+      if (prefs.theme_mode && ['dark', 'light', 'system'].includes(prefs.theme_mode) && prefs.theme_mode !== get().themeMode) {
+        const mode = prefs.theme_mode;
+        const effective = resolveEffectiveTheme(mode);
+        const resolvedColors = resolveThemeColors(get().themeStyle, effective, get().material3Theme);
+        set({
+          themeMode: mode,
+          effectiveTheme: effective,
+          isDark: effective === 'dark',
+          colors: resolvedColors,
+          accent: {
+            name: THEME_STYLES[get().themeStyle]?.name || 'Theme',
+            hex: resolvedColors.primary,
+            muted: resolvedColors.primaryContainer,
+          },
+        });
+        AsyncStorage.setItem(THEME_MODE_STORAGE_KEY, mode).catch(() => {});
+      }
+      if (
+        prefs.theme_style &&
+        ['precision_obsidian', 'warm_executive', 'swiss_minimal'].includes(prefs.theme_style) &&
+        get().themeStyle !== 'system_wallpaper' &&
+        prefs.theme_style !== get().themeStyle
+      ) {
+        const style = prefs.theme_style as ThemeStyleId;
+        const resolvedColors = resolveThemeColors(style, get().effectiveTheme, get().material3Theme);
+        set({
+          themeStyle: style,
+          colors: resolvedColors,
+          accent: {
+            name: THEME_STYLES[style]?.name || 'Theme',
+            hex: resolvedColors.primary,
+            muted: resolvedColors.primaryContainer,
+          },
+        });
+        AsyncStorage.setItem(THEME_STYLE_STORAGE_KEY, style).catch(() => {});
+      }
     },
 
     setThemeMode: async (mode: ThemeMode) => {
@@ -266,6 +318,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       });
 
       await AsyncStorage.setItem(THEME_MODE_STORAGE_KEY, mode).catch(() => {});
+      supabase.auth.getUser().then(({ data }) => {
+        if (data.user?.id) {
+          patchProfilePreferencesSafe(supabase, data.user.id, { theme_mode: mode }).catch(() => {});
+        }
+      }).catch(() => {});
     },
 
     setThemeStyle: async (style: ThemeStyleId) => {
@@ -287,6 +344,13 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       });
 
       await AsyncStorage.setItem(THEME_STYLE_STORAGE_KEY, style).catch(() => {});
+      if (style !== 'system_wallpaper') {
+        supabase.auth.getUser().then(({ data }) => {
+          if (data.user?.id) {
+            patchProfilePreferencesSafe(supabase, data.user.id, { theme_style: style }).catch(() => {});
+          }
+        }).catch(() => {});
+      }
     },
 
     setMaterial3Theme: (m3Theme: Material3Theme) => {

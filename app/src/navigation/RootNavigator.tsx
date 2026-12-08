@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useCallback } from 'react';
-import { View, StyleSheet, Platform, AppState } from 'react-native';
+import { View, Text, StyleSheet, Platform, AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ActivityIndicator } from 'react-native-paper';
 import {
@@ -14,6 +14,8 @@ import { isRunningInExpoGo } from 'expo';
 import { useShareIntent } from 'expo-share-intent';
 import { useAuthStore } from '../store/authStore';
 import { useFinanceStore } from '../store/financeStore';
+import { useOfflineQueueStore } from '../store/offlineQueueStore';
+import { startNetworkMonitor, stopNetworkMonitor } from '../services/networkMonitor';
 import { useSettingsStore, getGeminiStorageKey } from '../store/settingsStore';
 import { useMerchantRulesStore } from '../store/merchantRulesStore';
 import { AuthStack } from './AuthStack';
@@ -95,7 +97,9 @@ export const RootNavigator = () => {
     fetchLoans,
     subscribeRealtime,
     unsubscribeRealtime,
+    triggerCloudSync,
   } = useFinanceStore();
+  const { isOnline, isFlushing, queue } = useOfflineQueueStore();
 
   const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntent({
     disabled: Platform.OS === 'web',
@@ -249,17 +253,27 @@ export const RootNavigator = () => {
   useEffect(() => {
     if (user) {
       loadCachedData(user.id);
-      fetchInitialData(user.id);
-      fetchLoans();
-      subscribeRealtime(user.id);
+      if (!isGuest) {
+        startNetworkMonitor({
+          getUserId: () => useAuthStore.getState().user?.id,
+          onNetworkRestored: async (uid) => {
+            await triggerCloudSync();
+            subscribeRealtime(uid);
+          },
+        });
+        triggerCloudSync().catch(() => {});
+        subscribeRealtime(user.id);
+      }
     } else {
+      stopNetworkMonitor();
       unsubscribeRealtime();
     }
 
     return () => {
+      stopNetworkMonitor();
       unsubscribeRealtime();
     };
-  }, [user, loadCachedData, fetchInitialData, fetchLoans, subscribeRealtime, unsubscribeRealtime]);
+  }, [user, isGuest, loadCachedData, fetchInitialData, fetchLoans, subscribeRealtime, unsubscribeRealtime, triggerCloudSync]);
 
   const processSharedImage = useCallback(
     async (uri: string) => {
@@ -339,6 +353,7 @@ export const RootNavigator = () => {
           prefillType: parsed.suggestedType,
           prefillCategory: parsed.suggestedCategory,
           prefillDate: parsed.date || undefined,
+          prefillTime: parsed.time || undefined,
           accountId: parsed.matchedAccountId,
           prefillSource: 'screenshot',
           isAnalyzing: false,
@@ -408,6 +423,7 @@ export const RootNavigator = () => {
         prefillType: parsed.suggestedType,
         prefillCategory: parsed.suggestedCategory,
         prefillDate: parsed.date || undefined,
+        prefillTime: parsed.time || undefined,
         accountId: parsed.matchedAccountId,
         prefillSource: 'sms',
         resolutionTier: 'tier1_local',
@@ -466,6 +482,7 @@ export const RootNavigator = () => {
                     prefillType: refined.suggestedType,
                     prefillCategory: refined.suggestedCategory,
                     prefillDate: refined.date || undefined,
+                    prefillTime: refined.time || undefined,
                     accountId: refined.matchedAccountId,
                     prefillSource: 'sms',
                     resolutionTier: refined.resolutionTier,
@@ -652,6 +669,31 @@ export const RootNavigator = () => {
         isMandatory={isUpdateMandatory}
         onDismiss={() => setShowUpdateModal(false)}
       />
+      {session && !isGuest && (!isOnline || isFlushing || queue.length > 0) ? (
+        <View
+          pointerEvents="none"
+          style={[
+            styles.syncPill,
+            {
+              backgroundColor: !isOnline
+                ? 'rgba(245, 158, 11, 0.92)'
+                : isFlushing
+                ? 'rgba(99, 102, 241, 0.92)'
+                : 'rgba(16, 185, 129, 0.92)',
+            },
+          ]}
+        >
+          <Text style={styles.syncPillText}>
+            {!isOnline
+              ? queue.length > 0
+                ? `Offline • ${queue.length} pending sync`
+                : 'Offline mode • Saved locally'
+              : isFlushing
+              ? `Syncing ${queue.length} change${queue.length === 1 ? '' : 's'}...`
+              : `${queue.length} pending sync`}
+          </Text>
+        </View>
+      ) : null}
     </NavigationContainer>
   );
 };
@@ -661,5 +703,19 @@ const styles = StyleSheet.create({
     flex: 1,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+  syncPill: {
+    position: 'absolute',
+    bottom: 72,
+    alignSelf: 'center',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 999,
+    zIndex: 999,
+  },
+  syncPillText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+    fontWeight: '600',
   },
 });

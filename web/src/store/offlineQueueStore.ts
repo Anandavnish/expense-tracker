@@ -1,0 +1,528 @@
+// web/src/store/offlineQueueStore.ts
+import { create } from 'zustand';
+import { supabase } from '../services/supabase';
+import { insertAccountSafe, updateAccountSafe } from '@shared/utils/supabaseSync';
+import type { Account } from '@shared/types/database';
+import { getErrorMessage } from '../utils/errors';
+
+export type OfflineEntity =
+  | 'transaction'
+  | 'account'
+  | 'budget'
+  | 'loan'
+  | 'borrow'
+  | 'cc_payment'
+  | 'loan_settlement';
+
+export type OfflineAction = 'create' | 'update' | 'delete';
+
+export interface OfflineQueueItem {
+  id: string;
+  userId: string;
+  entity: OfflineEntity;
+  action: OfflineAction;
+  tempId?: string;
+  targetId?: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+  retryCount: number;
+  lastError?: string | null;
+}
+
+const getQueueKey = (userId: string) => `@web_offline_queue_${userId || 'default'}_v1`;
+const getTempMapKey = (userId: string) => `@web_offline_temp_map_${userId || 'default'}_v1`;
+
+export const isNetworkError = (err: unknown): boolean => {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+  if (!err) return false;
+  const errObj =
+    typeof err === 'object'
+      ? (err as { code?: unknown; message?: unknown; error_description?: unknown })
+      : null;
+  const code = String(errObj?.code || '');
+  if (code.startsWith('23') || code.startsWith('42') || code.startsWith('PGRST')) {
+    return false;
+  }
+  const msg = String(errObj?.message || errObj?.error_description || err || '').toLowerCase();
+  return (
+    msg.includes('failed to fetch') ||
+    msg.includes('networkerror') ||
+    msg.includes('network request failed') ||
+    msg.includes('fetch failed') ||
+    msg.includes('err_network') ||
+    msg.includes('offline') ||
+    msg.includes('timeout') ||
+    msg.includes('load failed')
+  );
+};
+
+export interface QueueFlushCallbacks {
+  onTempIdResolved?: (
+    entity: OfflineEntity,
+    tempId: string,
+    realRow: Record<string, unknown>
+  ) => void;
+  onSyncComplete?: (userId: string, syncedCount: number) => Promise<void> | void;
+}
+
+interface OfflineQueueState {
+  queue: OfflineQueueItem[];
+  tempIdMap: Record<string, string>;
+  isOnline: boolean;
+  isFlushing: boolean;
+  lastFlushAt: string | null;
+  lastSyncError: string | null;
+  activeUserId: string | null;
+
+  setOnline: (online: boolean) => void;
+  loadQueue: (userId: string) => void;
+  enqueue: (
+    item: Omit<OfflineQueueItem, 'id' | 'createdAt' | 'retryCount' | 'lastError'>
+  ) => void;
+  flushQueue: (
+    userId?: string,
+    callbacks?: QueueFlushCallbacks
+  ) => Promise<{ synced: number; remaining: number; error?: string }>;
+  clearQueue: (userId?: string) => void;
+}
+
+const persistQueue = (
+  userId: string,
+  queue: OfflineQueueItem[],
+  tempIdMap: Record<string, string>
+) => {
+  try {
+    localStorage.setItem(getQueueKey(userId), JSON.stringify(queue));
+    localStorage.setItem(getTempMapKey(userId), JSON.stringify(tempIdMap));
+  } catch {
+    // ignore quota errors
+  }
+};
+
+const resolvePayloadIds = (
+  payload: Record<string, unknown>,
+  tempIdMap: Record<string, string>
+): Record<string, unknown> => {
+  const next: Record<string, unknown> = { ...payload };
+  const idFields = [
+    'account_id',
+    'creditCardId',
+    'fromAccountId',
+    'linked_transaction_id',
+    'loan_id',
+    'id',
+  ];
+  for (const field of idFields) {
+    const val = next[field];
+    if (typeof val === 'string' && tempIdMap[val]) {
+      next[field] = tempIdMap[val];
+    }
+  }
+  return next;
+};
+
+const executeQueueItem = async (
+  item: OfflineQueueItem,
+  tempIdMap: Record<string, string>
+): Promise<{ realRow?: Record<string, unknown> }> => {
+  const resolvedTargetId =
+    item.targetId && tempIdMap[item.targetId] ? tempIdMap[item.targetId] : item.targetId;
+  const payload = resolvePayloadIds(item.payload, tempIdMap);
+
+  switch (item.entity) {
+    case 'account': {
+      if (item.action === 'create') {
+        const { data, error } = await insertAccountSafe(supabase, {
+          user_id: String(payload.user_id),
+          name: String(payload.name),
+          type: payload.type as Account['type'],
+          current_balance: Number(payload.current_balance),
+          credit_limit: (payload.credit_limit as number | null | undefined) ?? null,
+          billing_cycle_day: (payload.billing_cycle_day as number | null | undefined) ?? null,
+          payment_due_day: (payload.payment_due_day as number | null | undefined) ?? null,
+          current_statement_billed_due:
+            (payload.current_statement_billed_due as number | null | undefined) ?? null,
+          current_statement_date:
+            (payload.current_statement_date as string | null | undefined) ?? null,
+          bank_preset: (payload.bank_preset as string | null | undefined) ?? null,
+          card_issuer: (payload.card_issuer as string | null | undefined) ?? null,
+          custom_icon: (payload.custom_icon as string | null | undefined) ?? null,
+          custom_color: (payload.custom_color as string | null | undefined) ?? null,
+        });
+        if (error) throw error;
+        return { realRow: data as Record<string, unknown> };
+      }
+      if (item.action === 'update' && resolvedTargetId) {
+        const { error } = await updateAccountSafe(
+          supabase,
+          resolvedTargetId,
+          payload as Partial<Account>
+        );
+        if (error) throw error;
+        return {};
+      }
+      if (item.action === 'delete' && resolvedTargetId) {
+        const { error } = await supabase
+          .from('accounts')
+          .delete()
+          .eq('id', resolvedTargetId);
+        if (error) throw error;
+        return {};
+      }
+      return {};
+    }
+
+    case 'transaction': {
+      if (item.action === 'create') {
+        const insertPayload: Record<string, unknown> = {
+          user_id: payload.user_id,
+          account_id: payload.account_id ?? null,
+          type: payload.type,
+          amount: payload.amount,
+          category: payload.category,
+          note: payload.note ?? null,
+          date: payload.date,
+          source: payload.source || 'manual',
+        };
+        if (payload.transaction_time) {
+          insertPayload.transaction_time = payload.transaction_time;
+        }
+        if (payload.paid_by_friend !== undefined) {
+          insertPayload.paid_by_friend = payload.paid_by_friend;
+        }
+        if (payload.friend_name !== undefined) {
+          insertPayload.friend_name = payload.friend_name;
+        }
+        const { data, error } = await supabase
+          .from('transactions')
+          .insert(insertPayload)
+          .select()
+          .single();
+        if (error) throw error;
+        return { realRow: data };
+      }
+      if (item.action === 'update' && resolvedTargetId) {
+        const { error } = await supabase
+          .from('transactions')
+          .update(payload)
+          .eq('id', resolvedTargetId);
+        if (error) throw error;
+        return {};
+      }
+      if (item.action === 'delete' && resolvedTargetId) {
+        await supabase
+          .from('borrows')
+          .delete()
+          .eq('linked_transaction_id', resolvedTargetId);
+        const { error } = await supabase
+          .from('transactions')
+          .delete()
+          .eq('id', resolvedTargetId);
+        if (error) throw error;
+        return {};
+      }
+      return {};
+    }
+
+    case 'budget': {
+      if (item.action === 'create' || item.action === 'update') {
+        let q = supabase
+          .from('budgets')
+          .select('id')
+          .eq('user_id', payload.user_id)
+          .eq('month', payload.month);
+        if (payload.category === null || payload.category === undefined) {
+          q = q.is('category', null);
+        } else {
+          q = q.eq('category', payload.category);
+        }
+        const { data: existing } = await q.maybeSingle();
+
+        if (existing?.id) {
+          const { data, error } = await supabase
+            .from('budgets')
+            .update({ monthly_limit: payload.monthly_limit })
+            .eq('id', existing.id)
+            .select()
+            .single();
+          if (error) throw error;
+          return { realRow: data };
+        }
+        const { data, error } = await supabase
+          .from('budgets')
+          .insert({
+            user_id: payload.user_id,
+            category: payload.category ?? null,
+            monthly_limit: payload.monthly_limit,
+            month: payload.month,
+          })
+          .select()
+          .single();
+        if (error) throw error;
+        return { realRow: data };
+      }
+      if (item.action === 'delete') {
+        let query = supabase.from('budgets').delete();
+        if (resolvedTargetId && !resolvedTargetId.startsWith('temp_')) {
+          query = query.eq('id', resolvedTargetId);
+        } else if (payload.month && payload.userId) {
+          query = query.eq('user_id', payload.userId).eq('month', payload.month);
+          if (payload.category === null || payload.category === undefined) {
+            query = query.is('category', null);
+          } else {
+            query = query.eq('category', payload.category);
+          }
+        }
+        const { error } = await query;
+        if (error) throw error;
+        return {};
+      }
+      return {};
+    }
+
+    case 'loan': {
+      if (item.action === 'create') {
+        const { data, error } = await supabase.rpc('create_loan', {
+          p_person_name: payload.person_name,
+          p_type: payload.type,
+          p_principal: payload.principal,
+          p_date: payload.date,
+          p_due_date: payload.due_date ?? null,
+          p_account_id: payload.account_id ?? null,
+        });
+        if (error) throw error;
+        return { realRow: data };
+      }
+      if (item.action === 'update' && resolvedTargetId) {
+        const { data, error } = await supabase.rpc('update_loan', {
+          p_loan_id: resolvedTargetId,
+          p_person_name: payload.person_name ?? null,
+          p_principal: payload.principal ?? null,
+          p_date: payload.date ?? null,
+          p_due_date: payload.due_date ?? null,
+        });
+        if (error) throw error;
+        return { realRow: data };
+      }
+      if (item.action === 'delete' && resolvedTargetId) {
+        const { error } = await supabase.rpc('delete_loan', {
+          p_loan_id: resolvedTargetId,
+        });
+        if (error) throw error;
+        return {};
+      }
+      return {};
+    }
+
+    case 'loan_settlement': {
+      const { data, error } = await supabase.rpc('settle_person_loans', {
+        p_person_name: payload.person_name,
+        p_type: payload.type,
+        p_amount: payload.amount,
+        p_date: payload.date,
+        p_account_id: payload.account_id ?? null,
+      });
+      if (error) throw error;
+      return { realRow: data };
+    }
+
+    case 'cc_payment': {
+      const [expRes, incRes] = await Promise.all([
+        supabase
+          .from('transactions')
+          .insert({
+            user_id: payload.userId,
+            account_id: payload.fromAccountId,
+            type: 'expense',
+            amount: payload.amount,
+            category: 'Credit Card Payment',
+            note: payload.note || 'CC Bill Payment',
+            date: payload.date,
+            source: 'manual',
+          })
+          .select()
+          .single(),
+        supabase
+          .from('transactions')
+          .insert({
+            user_id: payload.userId,
+            account_id: payload.creditCardId,
+            type: 'income',
+            amount: payload.amount,
+            category: 'Credit Card Payment',
+            note: payload.note || 'Payment received',
+            date: payload.date,
+            source: 'manual',
+          })
+          .select()
+          .single(),
+      ]);
+      if (expRes.error) throw expRes.error;
+      if (incRes.error) throw incRes.error;
+      return {};
+    }
+
+    case 'borrow': {
+      if (item.action === 'delete' && resolvedTargetId) {
+        const { error } = await supabase.from('borrows').delete().eq('id', resolvedTargetId);
+        if (error) throw error;
+      }
+      return {};
+    }
+  }
+};
+
+export const useOfflineQueueStore = create<OfflineQueueState>((set, get) => ({
+  queue: [],
+  tempIdMap: {},
+  isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+  isFlushing: false,
+  lastFlushAt: null,
+  lastSyncError: null,
+  activeUserId: null,
+
+  setOnline: (online) => set({ isOnline: online }),
+
+  loadQueue: (userId) => {
+    if (!userId) return;
+    try {
+      const rawQueue = localStorage.getItem(getQueueKey(userId));
+      const rawMap = localStorage.getItem(getTempMapKey(userId));
+      set({
+        queue: rawQueue ? JSON.parse(rawQueue) : [],
+        tempIdMap: rawMap ? JSON.parse(rawMap) : {},
+        activeUserId: userId,
+      });
+    } catch {
+      set({ queue: [], tempIdMap: {}, activeUserId: userId });
+    }
+  },
+
+  enqueue: (item) => {
+    const userId = item.userId;
+    if (!userId) return;
+    const currentQueue = [...get().queue];
+
+    if (item.action === 'update' && item.targetId) {
+      const tempCreateIdx = currentQueue.findIndex(
+        (q) => q.entity === item.entity && q.action === 'create' && q.tempId === item.targetId
+      );
+      if (tempCreateIdx !== -1) {
+        currentQueue[tempCreateIdx] = {
+          ...currentQueue[tempCreateIdx],
+          payload: { ...currentQueue[tempCreateIdx].payload, ...item.payload },
+        };
+        set({ queue: currentQueue, activeUserId: userId });
+        persistQueue(userId, currentQueue, get().tempIdMap);
+        return;
+      }
+    }
+
+    if (item.action === 'delete' && item.targetId) {
+      const tempCreateIdx = currentQueue.findIndex(
+        (q) => q.entity === item.entity && q.action === 'create' && q.tempId === item.targetId
+      );
+      if (tempCreateIdx !== -1) {
+        const filtered = currentQueue.filter(
+          (q) =>
+            !(
+              q.entity === item.entity &&
+              (q.tempId === item.targetId || q.targetId === item.targetId)
+            )
+        );
+        set({ queue: filtered, activeUserId: userId });
+        persistQueue(userId, filtered, get().tempIdMap);
+        return;
+      }
+    }
+
+    const newItem: OfflineQueueItem = {
+      ...item,
+      id: `oq_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: new Date().toISOString(),
+      retryCount: 0,
+      lastError: null,
+    };
+
+    const nextQueue = [...currentQueue, newItem];
+    set({ queue: nextQueue, activeUserId: userId });
+    persistQueue(userId, nextQueue, get().tempIdMap);
+  },
+
+  flushQueue: async (targetUserId, callbacks) => {
+    const userId = targetUserId || get().activeUserId;
+    if (!userId) return { synced: 0, remaining: 0 };
+    if (get().isFlushing || !get().isOnline) {
+      return { synced: 0, remaining: get().queue.length };
+    }
+
+    const userItems = get().queue.filter((q) => q.userId === userId);
+    if (userItems.length === 0) return { synced: 0, remaining: 0 };
+
+    set({ isFlushing: true, lastSyncError: null });
+    let syncedCount = 0;
+    let currentQueue = [...get().queue];
+    const nextTempIdMap = { ...get().tempIdMap };
+
+    try {
+      for (const item of userItems) {
+        try {
+          const result = await executeQueueItem(item, nextTempIdMap);
+          if (item.tempId && typeof result.realRow?.id === 'string') {
+            nextTempIdMap[item.tempId] = result.realRow.id;
+            callbacks?.onTempIdResolved?.(item.entity, item.tempId, result.realRow);
+          }
+          currentQueue = currentQueue.filter((q) => q.id !== item.id);
+          syncedCount += 1;
+          set({ queue: currentQueue, tempIdMap: nextTempIdMap });
+          persistQueue(userId, currentQueue, nextTempIdMap);
+        } catch (err: unknown) {
+          const errMsg = getErrorMessage(err, 'Sync error');
+          if (isNetworkError(err)) {
+            set({ isFlushing: false, lastSyncError: getErrorMessage(err, 'Offline') });
+            return {
+              synced: syncedCount,
+              remaining: currentQueue.filter((q) => q.userId === userId).length,
+              error: errMsg,
+            };
+          }
+          currentQueue = currentQueue
+            .map((q) =>
+              q.id === item.id
+                ? { ...q, retryCount: q.retryCount + 1, lastError: errMsg }
+                : q
+            )
+            .filter((q) => q.retryCount < 3);
+          set({ queue: currentQueue, lastSyncError: errMsg });
+          persistQueue(userId, currentQueue, nextTempIdMap);
+        }
+      }
+
+      set({ isFlushing: false, lastFlushAt: new Date().toISOString() });
+      if (syncedCount > 0) {
+        await callbacks?.onSyncComplete?.(userId, syncedCount);
+      }
+      return {
+        synced: syncedCount,
+        remaining: currentQueue.filter((q) => q.userId === userId).length,
+      };
+    } catch (err: unknown) {
+      const errMsg = getErrorMessage(err, 'Flush failed');
+      set({ isFlushing: false, lastSyncError: errMsg });
+      return {
+        synced: syncedCount,
+        remaining: currentQueue.filter((q) => q.userId === userId).length,
+        error: errMsg,
+      };
+    }
+  },
+
+  clearQueue: (targetUserId) => {
+    const userId = targetUserId || get().activeUserId;
+    set({ queue: [], tempIdMap: {}, lastSyncError: null });
+    if (userId) {
+      localStorage.removeItem(getQueueKey(userId));
+      localStorage.removeItem(getTempMapKey(userId));
+    }
+  },
+}));

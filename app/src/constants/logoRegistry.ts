@@ -1,5 +1,8 @@
 // app/src/constants/logoRegistry.ts
 import { ImageSourcePropType } from 'react-native';
+import { normalizePresetId } from './bankPresets';
+
+export { normalizePresetId };
 
 /**
  * Static asset map for bank & card issuer logos.
@@ -47,18 +50,6 @@ export const BANK_LOGOS: Record<string, ImageSourcePropType> = {
   one_card: require('../../assets/logos/onecard.png'),
   'one card': require('../../assets/logos/onecard.png'),
 };
-
-/**
- * Normalizes preset identifier to match the registry.
- */
-export function normalizePresetId(presetId?: string | null): string {
-  if (!presetId) return '';
-  return presetId
-    .trim()
-    .toLowerCase()
-    .replace(/[_\-]+/g, ' ')
-    .replace(/\s+/g, ' ');
-}
 
 /**
  * Resolves static logo asset by preset id/code.

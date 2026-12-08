@@ -5,6 +5,7 @@ import {
   StyleSheet,
   ScrollView,
   TouchableOpacity,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { TextInput, ActivityIndicator } from 'react-native-paper';
@@ -13,6 +14,7 @@ import { useAuthStore } from '../../store/authStore';
 import { COLORS, SPACING } from '../../theme/tokens';
 import { TactileButton } from '../../components/TactileButton';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
+import { resolveWebAppUrl } from '../../services/appLinks';
 
 interface LoginScreenProps {
   navigation: any;
@@ -149,6 +151,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = () => {
               </TactileButton>
             </View>
           )}
+
+          <TouchableOpacity
+            onPress={async () => {
+              const url = await resolveWebAppUrl();
+              Linking.openURL(url).catch(() => {});
+            }}
+            style={styles.webLinkBtn}
+            activeOpacity={0.7}
+          >
+            <Ionicons name="globe-outline" size={14} color={COLORS.accent} />
+            <Text style={styles.webLinkText}>Open Web Dashboard</Text>
+          </TouchableOpacity>
         </View>
       </KeyboardAwareScrollView>
     </View>
@@ -267,6 +281,19 @@ const styles = StyleSheet.create({
   submitBtnText: {
     color: COLORS.textPrimary,
     fontSize: 14,
+    fontWeight: '600',
+  },
+  webLinkBtn: {
+    marginTop: SPACING.md,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: SPACING.xs,
+  },
+  webLinkText: {
+    color: COLORS.accent,
+    fontSize: 12,
     fontWeight: '600',
   },
 });

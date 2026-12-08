@@ -10,9 +10,21 @@ import {
   ImageStyle,
 } from 'react-native';
 import { useSettingsStore } from '../store/settingsStore';
-import { getBankLogo, normalizePresetId } from '../constants/logoRegistry';
-import { BANK_BRAND_COLORS, CARD_BRAND_COLORS } from '../theme/tokens';
+import { getBankLogo } from '../constants/logoRegistry';
+import {
+  getInitials,
+  inferPresetFromText,
+  resolveAccountPreset,
+  resolveAccountBrandColor,
+} from '../constants/bankPresets';
 import { Account } from '../types/database';
+
+export {
+  getInitials,
+  inferPresetFromText,
+  resolveAccountPreset,
+  resolveAccountBrandColor,
+};
 
 export interface BankLogoProps {
   /** Size (width & height) in density points. Defaults to 36 */
@@ -29,130 +41,6 @@ export interface BankLogoProps {
   style?: StyleProp<ViewStyle>;
   /** Optional inner Image style override */
   imageStyle?: StyleProp<ImageStyle>;
-}
-
-/**
- * Extracts 1-2 uppercase initials from a name or preset.
- */
-export function getInitials(name?: string | null, presetId?: string | null): string {
-  const target = (name || presetId || '').trim();
-  if (!target) return 'BK';
-
-  // Strip non-alphanumeric leading symbols (like '+ Custom' or '•')
-  const clean = target.replace(/^[+\-•\s]+/, '').trim();
-  if (!clean) return 'BK';
-
-  const parts = clean.split(/[\s•\-_/]+/).filter(Boolean);
-  if (parts.length >= 2) {
-    const first = parts[0].charAt(0).toUpperCase();
-    const second = parts[1].charAt(0).toUpperCase();
-    if (/[A-Z0-9]/.test(first) && /[A-Z0-9]/.test(second)) {
-      return `${first}${second}`;
-    }
-    if (/[A-Z0-9]/.test(first)) return first;
-  }
-
-  // Single word: take first 1-2 letters
-  const word = parts[0] || '';
-  const letters = word.replace(/[^A-Za-z0-9]/g, '');
-  if (letters.length >= 2) {
-    return letters.substring(0, 2).toUpperCase();
-  }
-  if (letters.length === 1) {
-    return letters.toUpperCase();
-  }
-  return 'BK';
-}
-
-/**
- * Infers a known bank or card preset ID from freeform text / account names.
- */
-export function inferPresetFromText(text?: string | null): string | null {
-  if (!text) return null;
-  const clean = text.trim();
-  if (!clean) return null;
-
-  // If text contains '•', check the parts first
-  if (clean.includes('•')) {
-    const parts = clean.split('•').map((s) => s.trim());
-    for (const part of parts) {
-      const match = inferPresetFromText(part);
-      if (match) return match;
-    }
-  }
-
-  const lower = clean.toLowerCase();
-
-  // Distinct card brands & multi-word presets
-  if (lower.includes('sbi card') || lower.includes('sbicard')) return 'SBI Card';
-  if (lower.includes('onecard') || lower.includes('one card')) return 'OneCard';
-  if (lower.includes('india post') || lower.includes('ippb') || lower.includes('post office')) return 'India Post';
-  if (lower.includes('bank of baroda') || lower.includes('bob')) return 'BOB';
-  if (lower.includes('punjab national') || lower.includes('pnb')) return 'PNB';
-  if (lower.includes('state bank') || lower.includes('sbi')) return 'SBI';
-
-  // Bank & Card single names
-  if (lower.includes('hdfc')) return 'HDFC';
-  if (lower.includes('icici')) return 'ICICI';
-  if (lower.includes('axis')) return 'Axis';
-  if (lower.includes('kotak')) return 'Kotak';
-  if (lower.includes('canara')) return 'Canara';
-  if (lower.includes('fino')) return 'Fino';
-  if (lower.includes('slice')) return 'Slice';
-
-  return null;
-}
-
-/**
- * Extracts preset code from an Account if present or inferred from name.
- */
-export function resolveAccountPreset(acc?: Account | null): string | null {
-  if (!acc) return null;
-  if (acc.type === 'bank') {
-    if (acc.bank_preset && acc.bank_preset !== 'Custom') return acc.bank_preset;
-  }
-  if (acc.type === 'credit_card') {
-    if (acc.card_issuer && acc.card_issuer !== 'Custom') return acc.card_issuer;
-  }
-  // Check name if formatted as "Preset • CustomName" or containing brand keywords
-  if (acc.name) {
-    const inferred = inferPresetFromText(acc.name);
-    if (inferred) return inferred;
-  }
-  return acc.bank_preset || acc.card_issuer || null;
-}
-
-/**
- * Resolves brand color for an Account / preset fallback.
- */
-export function resolveAccountBrandColor(
-  acc?: Account | null,
-  presetId?: string | null,
-  fallbackColor: string = '#6366F1'
-): string {
-  if (acc?.custom_color) return acc.custom_color;
-  if (acc?.type === 'cash') return '#10B981';
-
-  const effectivePreset = presetId || resolveAccountPreset(acc) || inferPresetFromText(acc?.name);
-  if (effectivePreset) {
-    const norm = normalizePresetId(effectivePreset).replace(/\s+/g, '');
-    if (norm === 'sbi') return BANK_BRAND_COLORS.sbi;
-    if (norm === 'indiapost' || norm === 'ippb') return BANK_BRAND_COLORS.indiaPost;
-    if (norm === 'hdfc') return BANK_BRAND_COLORS.hdfc;
-    if (norm === 'canara') return BANK_BRAND_COLORS.canara;
-    if (norm === 'pnb') return BANK_BRAND_COLORS.pnb;
-    if (norm === 'bob') return BANK_BRAND_COLORS.bob;
-    if (norm === 'fino' || norm === 'finobank') return BANK_BRAND_COLORS.fino;
-
-    if (norm === 'sbicard') return CARD_BRAND_COLORS.sbiCard;
-    if (norm === 'icici') return CARD_BRAND_COLORS.icici;
-    if (norm === 'axis') return CARD_BRAND_COLORS.axis;
-    if (norm === 'kotak') return CARD_BRAND_COLORS.kotak;
-    if (norm === 'slice') return CARD_BRAND_COLORS.slice;
-    if (norm === 'onecard') return CARD_BRAND_COLORS.oneCard;
-  }
-
-  return fallbackColor;
 }
 
 export const BankLogo: React.FC<BankLogoProps> = ({

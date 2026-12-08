@@ -10,6 +10,7 @@ import {
   inferCategoryFromText,
   extractMerchant,
   extractTransactionDate,
+  extractTransactionTime,
   extractUpiReference,
   extractAmountWithProminence,
   CATEGORY_KEYWORD_MAP,
@@ -22,6 +23,7 @@ export {
   inferCategoryFromText,
   extractMerchant,
   extractTransactionDate,
+  extractTransactionTime,
   extractUpiReference,
   extractAmountWithProminence,
   CATEGORY_KEYWORD_MAP,
@@ -34,6 +36,7 @@ export interface ParsedSmsData {
   suggested_category: string;
   suggested_type: TransactionType;
   date_if_present: string | null;
+  time_if_present?: string | null;
   account_hint?: string;
   matched_account_id?: string;
   raw_reference?: string;
@@ -72,6 +75,7 @@ export function parseBankingSms(
     suggested_category: result.suggestedCategory,
     suggested_type: result.suggestedType,
     date_if_present: result.date,
+    time_if_present: result.time,
     account_hint: result.accountHint,
     matched_account_id: result.matchedAccountId,
     raw_reference: result.upiRef || undefined,

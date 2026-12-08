@@ -21,6 +21,8 @@ import {
 } from '../types/database';
 import { RealtimeChannel } from '@supabase/supabase-js';
 import { useMerchantRulesStore } from './merchantRulesStore';
+import { useOfflineQueueStore, isNetworkError } from './offlineQueueStore';
+import { useSettingsStore } from './settingsStore';
 import {
   formatLocalDate,
   calculateOutstanding,
@@ -28,6 +30,17 @@ import {
   fromPaise,
   compareBorrowsVsLoansAudit,
 } from '../utils/loans';
+import { sortTransactionsNewestFirst } from '../utils/transactionSort';
+import {
+  insertAccountSafe,
+  updateAccountSafe,
+  fetchProfilePreferencesSafe,
+  patchProfilePreferencesSafe,
+  fetchAiOverviewsSafe,
+  upsertAiOverviewSafe,
+  mergeAccountMetadataPreferRemote,
+  SyncedAiOverviewEntry,
+} from '../utils/supabaseSync';
 
 export const getStorageKey = (userId?: string | null) => {
   return `@finance_store_cache_${userId || 'default'}_v3`;
@@ -63,6 +76,38 @@ const GLOBAL_ACCOUNT_META_KEY = '@account_metadata_global_v1';
 const inProgressSettleBorrowIds = new Set<string>();
 
 export const getInMemoryAccountMetadata = () => inMemoryAccountMetadata;
+
+let inMemoryTransactionTimeMeta: Record<string, string> = {};
+const getTxTimeMetaKey = (userId: string) => `@transaction_time_meta_${userId || 'default'}_v1`;
+
+export const saveTransactionTimeMeta = async (
+  userId: string,
+  txId: string,
+  time: string | null | undefined
+) => {
+  if (!time) return;
+  try {
+    inMemoryTransactionTimeMeta[txId] = time;
+    const key = getTxTimeMetaKey(userId);
+    const raw = await AsyncStorage.getItem(key);
+    const map: Record<string, string> = raw ? JSON.parse(raw) : {};
+    map[txId] = time;
+    await AsyncStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // non-fatal
+  }
+};
+
+export const loadTransactionTimeMeta = async (userId: string): Promise<Record<string, string>> => {
+  try {
+    const raw = await AsyncStorage.getItem(getTxTimeMetaKey(userId));
+    const parsed: Record<string, string> = raw ? JSON.parse(raw) : {};
+    inMemoryTransactionTimeMeta = { ...inMemoryTransactionTimeMeta, ...parsed };
+  } catch {
+    // non-fatal
+  }
+  return inMemoryTransactionTimeMeta;
+};
 
 export const saveAccountMetadata = async (
   userId: string | null | undefined,
@@ -149,11 +194,12 @@ export const hydrateTransactions = (
     }
   });
 
-  return transactions.map((tx) => {
+  const hydrated = transactions.map((tx) => {
     const linkedLoan = loanMap.get(tx.id);
     const linkedPayment = paymentMap.get(tx.id);
     let friendName = tx.friend_name || null;
     let isPaidByFriend = Boolean(tx.paid_by_friend);
+    const resolvedTime = tx.transaction_time ?? inMemoryTransactionTimeMeta[tx.id] ?? null;
 
     if (tx.type === 'expense' && linkedLoan && linkedLoan.type === 'borrowed') {
       isPaidByFriend = true;
@@ -173,13 +219,17 @@ export const hydrateTransactions = (
     if (isPaidByFriend) {
       return {
         ...tx,
+        transaction_time: resolvedTime,
         paid_by_friend: true,
         friend_name: friendName || 'Friend',
       };
     }
 
-    return tx;
+    return resolvedTime !== tx.transaction_time
+      ? { ...tx, transaction_time: resolvedTime }
+      : tx;
   });
+  return sortTransactionsNewestFirst(hydrated);
 };
 
 const persistFinanceCache = (
@@ -838,12 +888,28 @@ export const calculateHistoricalNetWorth = (
 };
 
 const sortAccountsByOrder = (accounts: Account[], orderIds: string[] | null): Account[] => {
-  if (!orderIds || orderIds.length === 0) return accounts;
+  if (!orderIds || orderIds.length === 0) {
+    const hasDisplayOrder = accounts.some((a) => typeof a.display_order === 'number');
+    if (!hasDisplayOrder) return accounts;
+    return [...accounts].sort((a, b) => {
+      const da = typeof a.display_order === 'number' ? a.display_order : 9999;
+      const db = typeof b.display_order === 'number' ? b.display_order : 9999;
+      return da - db;
+    });
+  }
   const orderMap = new Map<string, number>();
   orderIds.forEach((id, idx) => orderMap.set(id, idx));
   return [...accounts].sort((a, b) => {
-    const orderA = orderMap.has(a.id) ? (orderMap.get(a.id) as number) : 9999;
-    const orderB = orderMap.has(b.id) ? (orderMap.get(b.id) as number) : 9999;
+    const orderA = orderMap.has(a.id)
+      ? (orderMap.get(a.id) as number)
+      : typeof a.display_order === 'number'
+      ? a.display_order
+      : 9999;
+    const orderB = orderMap.has(b.id)
+      ? (orderMap.get(b.id) as number)
+      : typeof b.display_order === 'number'
+      ? b.display_order
+      : 9999;
     return orderA - orderB;
   });
 };
@@ -888,7 +954,7 @@ interface FinanceState {
   inlineError: string | null;
   activeChannel: RealtimeChannel | null;
   lastSyncedAt: string | null;
-  syncStatus: 'idle' | 'syncing' | 'synced' | 'error';
+  syncStatus: 'idle' | 'syncing' | 'synced' | 'pending_sync' | 'error';
 
   // Actions
   setInlineError: (error: string | null) => void;
@@ -1067,6 +1133,8 @@ interface FinanceState {
 
   // Month lock & unlock state
   unlockedMonths: Record<string, number>;
+  aiOverviews: Record<string, SyncedAiOverviewEntry>;
+  saveAiOverview: (month: string, text: string, generatedAt: string) => Promise<void>;
   unlockMonth: (month: string, durationMinutes?: number) => void;
   lockMonth: (month: string) => void;
   isMonthLocked: (month: string) => boolean;
@@ -1149,6 +1217,24 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   lastSyncedAt: null,
   syncStatus: 'idle',
   unlockedMonths: {},
+  aiOverviews: {},
+
+  saveAiOverview: async (month: string, text: string, generatedAt: string) => {
+    const uid = get().currentUserId;
+    set((state) => ({
+      aiOverviews: {
+        ...state.aiOverviews,
+        [month]: { text, generatedAt },
+      },
+    }));
+    await AsyncStorage.setItem(
+      `@finance_ai_overview_${month}`,
+      JSON.stringify({ month, text, generatedAt })
+    ).catch(() => {});
+    if (uid && !isGuestUser(uid)) {
+      await upsertAiOverviewSafe(supabase, uid, month, text, generatedAt);
+    }
+  },
 
   unlockMonth: (month: string, durationMinutes = 30) => {
     const status = getMonthLockStatus(month);
@@ -1283,6 +1369,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         return;
       }
       set({ currentUserId: effectiveUserId });
+      useOfflineQueueStore.getState().loadQueue(effectiveUserId).catch(() => {});
 
       const [cached, cachedCats, cachedOrder, cachedDeleted] = await Promise.all([
         AsyncStorage.getItem(getStorageKey(effectiveUserId)),
@@ -1359,6 +1446,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const monthlySnapshots = ((parsed.monthlySnapshots || []) as MonthlySnapshot[]).filter(
           (ms) => ms.user_id === effectiveUserId
         );
+        await loadTransactionTimeMeta(effectiveUserId);
         const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
         const budgets = ((parsed.budgets || []) as Budget[]).filter(
           (bg) => bg.user_id === effectiveUserId
@@ -1436,7 +1524,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           const list: string[] = JSON.parse(stored);
           const filtered = list.filter((c) => c.toLowerCase() !== trimmed.toLowerCase());
           AsyncStorage.setItem(getDeletedCategoriesKey(userId), JSON.stringify(filtered)).catch(() => {});
+          if (userId && !isGuestUser(userId)) {
+            patchProfilePreferencesSafe(supabase, userId, { categories: updated, deleted_categories: filtered }).catch(() => {});
+          }
         } catch {}
+      } else if (userId && !isGuestUser(userId)) {
+        patchProfilePreferencesSafe(supabase, userId, { categories: updated }).catch(() => {});
       }
     }).catch(() => {});
   },
@@ -1500,6 +1593,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const userId = state.currentUserId;
     persistFinanceCache(get());
     AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { categories: updatedCategories }).catch(() => {});
+    }
 
     // Remove oldCategory from deleted blacklist if it was there
     AsyncStorage.getItem(getDeletedCategoriesKey(userId)).then((stored) => {
@@ -1556,6 +1652,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const userId = get().currentUserId;
     AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(categories)).catch(() => {});
     persistFinanceCache(get());
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { categories }).catch(() => {});
+    }
   },
 
   resetCategoriesToDefault: () => {
@@ -1565,6 +1664,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     AsyncStorage.removeItem(getCategoriesKey(userId)).catch(() => {});
     AsyncStorage.removeItem(getDeletedCategoriesKey(userId)).catch(() => {});
     persistFinanceCache(get());
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { categories: defaults, deleted_categories: [] }).catch(() => {});
+    }
   },
 
   removeCategory: async (category: string) => {
@@ -1647,6 +1749,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const userId = state.currentUserId;
     persistFinanceCache(get());
     AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { categories: updatedCategories }).catch(() => {});
+    }
 
     // Record in deleted categories blacklist
     AsyncStorage.getItem(getDeletedCategoriesKey(userId)).then((stored) => {
@@ -1654,6 +1759,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (!list.some((c) => c.toLowerCase() === cleanTarget.toLowerCase())) {
         list.push(cleanTarget.toLowerCase());
         AsyncStorage.setItem(getDeletedCategoriesKey(userId), JSON.stringify(list)).catch(() => {});
+      }
+      if (userId && !isGuestUser(userId)) {
+        patchProfilePreferencesSafe(supabase, userId, { categories: updatedCategories, deleted_categories: list }).catch(() => {});
       }
     }).catch(() => {});
 
@@ -1720,6 +1828,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         cachedOrder,
         cachedCats,
         cachedDeleted,
+        profilePrefs,
+        remoteAiOverviews,
       ] = await Promise.all([
         supabase
           .from('accounts')
@@ -1768,17 +1878,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         AsyncStorage.getItem(getAccountOrderKey(userId)),
         AsyncStorage.getItem(getCategoriesKey(userId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(userId)),
+        fetchProfilePreferencesSafe(supabase, userId),
+        fetchAiOverviewsSafe(supabase, userId),
       ]);
 
       let orderIds: string[] | null = null;
-      if (cachedOrder) {
+      if (profilePrefs?.account_order && Array.isArray(profilePrefs.account_order)) {
+        orderIds = profilePrefs.account_order;
+      } else if (cachedOrder) {
         try {
           orderIds = JSON.parse(cachedOrder);
         } catch {}
       }
 
       let parsedCustomCats: string[] | null = null;
-      if (cachedCats) {
+      if (profilePrefs?.categories && Array.isArray(profilePrefs.categories) && profilePrefs.categories.length > 0) {
+        parsedCustomCats = profilePrefs.categories;
+      } else if (cachedCats) {
         try {
           const parsed = JSON.parse(cachedCats);
           if (Array.isArray(parsed)) {
@@ -1788,7 +1904,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
 
       let parsedDeletedCats: string[] = [];
-      if (cachedDeleted) {
+      if (profilePrefs?.deleted_categories && Array.isArray(profilePrefs.deleted_categories)) {
+        parsedDeletedCats = profilePrefs.deleted_categories;
+      } else if (cachedDeleted) {
         try {
           const parsed = JSON.parse(cachedDeleted);
           if (Array.isArray(parsed)) {
@@ -1797,7 +1915,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         } catch {}
       }
 
-      const metaMap = await loadAllAccountMetadata(userId);
+      const localMetaMap = await loadAllAccountMetadata(userId);
+      const remoteMetaMap = profilePrefs?.account_meta || {};
+      const metaMap = { ...localMetaMap, ...remoteMetaMap };
       const rawAccounts = (accountsRes.data as Account[]) || [];
       const accountsWithMeta = rawAccounts.map((acc) => {
         const meta = metaMap[acc.id];
@@ -1819,6 +1939,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const borrows = (borrowsRes.data as Borrow[]) || [];
       const loans = (!loansRes.error && (loansRes.data as Loan[])) || [];
       const loanPayments = (!paymentsRes.error && (paymentsRes.data as LoanPayment[])) || [];
+      await loadTransactionTimeMeta(userId);
       const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
       let budgets = (budgetsRes.data as Budget[]) || [];
       let budgetSummaries = (summaryRes.data as BudgetSummary[]) || [];
@@ -1892,10 +2013,25 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         budgets,
         budgetSummaries,
         categories,
+        aiOverviews: { ...get().aiOverviews, ...(remoteAiOverviews || {}) },
         isInitialLoading: false,
         syncStatus: 'synced',
         lastSyncedAt: new Date().toISOString(),
       });
+
+      if (profilePrefs) {
+        useSettingsStore.getState().applySyncedPreferences(profilePrefs);
+      }
+
+      // Mirror remote AI overviews to per-month local AsyncStorage cache
+      if (remoteAiOverviews) {
+        for (const [m, entry] of Object.entries(remoteAiOverviews)) {
+          AsyncStorage.setItem(
+            `@finance_ai_overview_${m}`,
+            JSON.stringify({ month: m, text: entry.text, generatedAt: entry.generatedAt })
+          ).catch(() => {});
+        }
+      }
 
       AsyncStorage.setItem(
         getCategoriesKey(userId),
@@ -1988,90 +2124,22 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                 accounts: deduplicateAccounts(
                   state.accounts.map((a) => {
                     if (a.id !== updatedAcc.id) return a;
-                    // ALWAYS preserve existing in-memory metadata not stored in the DB columns
-                    return {
-                      ...a,
-                      ...updatedAcc,
-                      billing_cycle_day:
-                        existingAcc?.billing_cycle_day ??
-                        a.billing_cycle_day ??
-                        meta.billing_cycle_day ??
-                        updatedAcc.billing_cycle_day ??
-                        null,
-                      payment_due_day:
-                        existingAcc?.payment_due_day ??
-                        a.payment_due_day ??
-                        meta.payment_due_day ??
-                        updatedAcc.payment_due_day ??
-                        null,
-                      current_statement_billed_due:
-                        existingAcc?.current_statement_billed_due ??
-                        a.current_statement_billed_due ??
-                        meta.current_statement_billed_due ??
-                        updatedAcc.current_statement_billed_due ??
-                        null,
-                      current_statement_date:
-                        existingAcc?.current_statement_date ??
-                        a.current_statement_date ??
-                        meta.current_statement_date ??
-                        updatedAcc.current_statement_date ??
-                        null,
-                      bank_preset:
-                        existingAcc?.bank_preset ??
-                        a.bank_preset ??
-                        meta.bank_preset ??
-                        updatedAcc.bank_preset ??
-                        null,
-                      card_issuer:
-                        existingAcc?.card_issuer ??
-                        a.card_issuer ??
-                        meta.card_issuer ??
-                        updatedAcc.card_issuer ??
-                        null,
-                      custom_icon:
-                        existingAcc?.custom_icon ??
-                        a.custom_icon ??
-                        meta.custom_icon ??
-                        updatedAcc.custom_icon ??
-                        null,
-                      custom_color:
-                        existingAcc?.custom_color ??
-                        a.custom_color ??
-                        meta.custom_color ??
-                        updatedAcc.custom_color ??
-                        null,
-                    };
+                    return mergeAccountMetadataPreferRemote(updatedAcc, meta, existingAcc ?? a);
                   })
                 ),
               };
             });
+            saveAccountMetadata(userId, updatedAcc.id, {
+              ...(updatedAcc.billing_cycle_day !== undefined ? { billing_cycle_day: updatedAcc.billing_cycle_day } : {}),
+              ...(updatedAcc.payment_due_day !== undefined ? { payment_due_day: updatedAcc.payment_due_day } : {}),
+              ...(updatedAcc.current_statement_billed_due !== undefined ? { current_statement_billed_due: updatedAcc.current_statement_billed_due } : {}),
+              ...(updatedAcc.current_statement_date !== undefined ? { current_statement_date: updatedAcc.current_statement_date } : {}),
+              ...(updatedAcc.bank_preset !== undefined ? { bank_preset: updatedAcc.bank_preset } : {}),
+              ...(updatedAcc.card_issuer !== undefined ? { card_issuer: updatedAcc.card_issuer } : {}),
+              ...(updatedAcc.custom_icon !== undefined ? { custom_icon: updatedAcc.custom_icon } : {}),
+              ...(updatedAcc.custom_color !== undefined ? { custom_color: updatedAcc.custom_color } : {}),
+            });
             persistFinanceCache(get());
-
-            // Guarantee fresh metadata sync from storage as backup
-            loadAllAccountMetadata(userId).then((freshMeta) => {
-              const freshAccMeta = freshMeta[updatedAcc.id];
-              if (freshAccMeta) {
-                set((state) => ({
-                  accounts: state.accounts.map((a) =>
-                    a.id === updatedAcc.id
-                      ? {
-                          ...a,
-                          billing_cycle_day: a.billing_cycle_day ?? freshAccMeta.billing_cycle_day ?? null,
-                          payment_due_day: a.payment_due_day ?? freshAccMeta.payment_due_day ?? null,
-                          current_statement_billed_due:
-                            a.current_statement_billed_due ?? freshAccMeta.current_statement_billed_due ?? null,
-                          current_statement_date:
-                            a.current_statement_date ?? freshAccMeta.current_statement_date ?? null,
-                          bank_preset: a.bank_preset ?? freshAccMeta.bank_preset ?? null,
-                          card_issuer: a.card_issuer ?? freshAccMeta.card_issuer ?? null,
-                          custom_icon: a.custom_icon ?? freshAccMeta.custom_icon ?? null,
-                          custom_color: a.custom_color ?? freshAccMeta.custom_color ?? null,
-                        }
-                      : a
-                  ),
-                }));
-              }
-            }).catch(() => {});
           } else if (payload.eventType === 'DELETE') {
             const oldId = payload.old.id;
             set({ accounts: current.filter((a) => a.id !== oldId) });
@@ -2213,6 +2281,68 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           }
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'ai_overviews', filter: `user_id=eq.${userId}` },
+        (payload) => {
+          const row = payload.new as any;
+          if (payload.eventType === 'DELETE') {
+            const oldMonth = (payload.old as any)?.month;
+            if (oldMonth) {
+              set((state) => {
+                const next = { ...state.aiOverviews };
+                delete next[oldMonth];
+                return { aiOverviews: next };
+              });
+            }
+            return;
+          }
+          if (row?.month && row?.content) {
+            const entry = { text: row.content, generatedAt: row.generated_at || new Date().toISOString() };
+            set((state) => ({
+              aiOverviews: { ...state.aiOverviews, [row.month]: entry },
+            }));
+            AsyncStorage.setItem(
+              `@finance_ai_overview_${row.month}`,
+              JSON.stringify({ month: row.month, ...entry })
+            ).catch(() => {});
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'profiles', filter: `id=eq.${userId}` },
+        (payload) => {
+          const prefs = (payload.new as any)?.preferences;
+          if (!prefs || typeof prefs !== 'object') return;
+          useSettingsStore.getState().applySyncedPreferences(prefs);
+          if (Array.isArray(prefs.categories) && prefs.categories.length > 0) {
+            set({ categories: prefs.categories });
+            AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(prefs.categories)).catch(() => {});
+          }
+          if (Array.isArray(prefs.account_order)) {
+            AsyncStorage.setItem(getAccountOrderKey(userId), JSON.stringify(prefs.account_order)).catch(() => {});
+            set((state) => ({
+              accounts: sortAccountsByOrder(state.accounts, prefs.account_order),
+            }));
+          }
+          if (prefs.account_meta && typeof prefs.account_meta === 'object') {
+            for (const [accId, m] of Object.entries(prefs.account_meta)) {
+              if (m && typeof m === 'object') {
+                saveAccountMetadata(userId, accId, m as AccountMetadata);
+              }
+            }
+            set((state) => ({
+              accounts: state.accounts.map((acc) => {
+                const m = prefs.account_meta[acc.id];
+                if (!m) return acc;
+                return { ...acc, ...m };
+              }),
+            }));
+          }
+          persistFinanceCache(get());
+        }
+      )
       .subscribe();
 
     set({ activeChannel: channel });
@@ -2241,8 +2371,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const optimisticTx: Transaction = {
       ...txData,
       id: tempId,
+      transaction_time: txData.transaction_time ?? null,
       created_at: new Date().toISOString(),
     };
+    if (txData.transaction_time) {
+      saveTransactionTimeMeta(txData.user_id, tempId, txData.transaction_time);
+    }
 
     const prevTransactions = [...get().transactions];
     const prevAccounts = [...get().accounts];
@@ -2325,7 +2459,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     });
 
     set({
-      transactions: [optimisticTx, ...prevTransactions],
+      transactions: sortTransactionsNewestFirst([optimisticTx, ...prevTransactions]),
       accounts: updatedAccounts,
       budgetSummaries: updatedSummaries,
       inlineError: null,
@@ -2350,11 +2484,56 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     }
 
+    if (!useOfflineQueueStore.getState().isOnline) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: txData.user_id,
+        entity: 'transaction',
+        action: 'create',
+        tempId,
+        payload: { ...txData },
+      });
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
     try {
       let insertSource = txData.source;
+      const baseInsertPayload: Record<string, any> = {
+        user_id: txData.user_id,
+        account_id: txData.account_id,
+        type: txData.type,
+        amount: txData.amount,
+        category: txData.category,
+        note: txData.note,
+        date: txData.date,
+        source: insertSource,
+      };
+      if (txData.transaction_time) {
+        baseInsertPayload.transaction_time = txData.transaction_time;
+      }
+
       let { data, error } = await supabase
         .from('transactions')
-        .insert({
+        .insert(baseInsertPayload)
+        .select()
+        .single();
+
+      // Graceful fallback if remote DB hasn't added transaction_time column yet or restricts source
+      if (
+        error &&
+        (error.message?.includes('transaction_time') ||
+          error.code === 'PGRST204' ||
+          error.code === '42703' ||
+          error.message?.includes('transactions_source_check') ||
+          error.code === '23514')
+      ) {
+        const fallbackSource: TransactionSource =
+          error.message?.includes('transactions_source_check') || error.code === '23514'
+            ? insertSource === 'screenshot'
+              ? 'screenshot'
+              : 'manual'
+            : insertSource;
+        const fallbackPayload: Record<string, any> = {
           user_id: txData.user_id,
           account_id: txData.account_id,
           type: txData.type,
@@ -2362,27 +2541,19 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           category: txData.category,
           note: txData.note,
           date: txData.date,
-          source: insertSource,
-        })
-        .select()
-        .single();
-
-      // Graceful fallback: If Supabase schema has check constraint restricting source to ('manual', 'screenshot'),
-      // automatically retry with 'manual' so transaction creation is NEVER blocked for the user
-      if (error && (error.message?.includes('transactions_source_check') || error.code === '23514')) {
-        const fallbackSource: TransactionSource = insertSource === 'screenshot' ? 'screenshot' : 'manual';
+          source: fallbackSource,
+        };
+        if (
+          txData.transaction_time &&
+          !error.message?.includes('transaction_time') &&
+          error.code !== 'PGRST204' &&
+          error.code !== '42703'
+        ) {
+          fallbackPayload.transaction_time = txData.transaction_time;
+        }
         const retryResult = await supabase
           .from('transactions')
-          .insert({
-            user_id: txData.user_id,
-            account_id: txData.account_id,
-            type: txData.type,
-            amount: txData.amount,
-            category: txData.category,
-            note: txData.note,
-            date: txData.date,
-            source: fallbackSource,
-          })
+          .insert(fallbackPayload)
           .select()
           .single();
         data = retryResult.data;
@@ -2391,23 +2562,46 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       if (error) throw error;
 
-      const realTx = data as Transaction;
+      const rawRealTx = data as Transaction;
+      const resolvedTime = rawRealTx.transaction_time ?? txData.transaction_time ?? null;
+      if (resolvedTime) {
+        saveTransactionTimeMeta(txData.user_id, rawRealTx.id, resolvedTime);
+      }
+      const realTx: Transaction = {
+        ...rawRealTx,
+        transaction_time: resolvedTime,
+      };
       set((state) => {
         const alreadyHasReal = state.transactions.some((t) => t.id === realTx.id);
         if (alreadyHasReal) {
           return {
-            transactions: state.transactions.filter((t) => t.id !== tempId),
+            transactions: sortTransactionsNewestFirst(
+              state.transactions.filter((t) => t.id !== tempId)
+            ),
           };
         }
         return {
-          transactions: deduplicateTransactions(
-            state.transactions.map((t) => (t.id === tempId ? realTx : t))
+          transactions: sortTransactionsNewestFirst(
+            deduplicateTransactions(
+              state.transactions.map((t) => (t.id === tempId ? realTx : t))
+            )
           ),
         };
       });
 
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: txData.user_id,
+          entity: 'transaction',
+          action: 'create',
+          tempId,
+          payload: { ...txData },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         transactions: prevTransactions,
         accounts: prevAccounts,
@@ -2535,6 +2729,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     }
 
+    if (!useOfflineQueueStore.getState().isOnline || transactionId.startsWith('temp_')) {
+      const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
+      const dbUpdates: Record<string, any> = {};
+      for (const field of validTxDbFields) {
+        if (field in updates) dbUpdates[field] = (updates as any)[field];
+      }
+      await useOfflineQueueStore.getState().enqueue({
+        userId: oldTx.user_id,
+        entity: 'transaction',
+        action: 'update',
+        targetId: transactionId,
+        payload: dbUpdates,
+      });
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
     try {
       const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source'];
       const dbUpdates: Record<string, any> = {};
@@ -2590,6 +2801,22 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
+        const dbUpdates: Record<string, any> = {};
+        for (const field of validTxDbFields) {
+          if (field in updates) dbUpdates[field] = (updates as any)[field];
+        }
+        await useOfflineQueueStore.getState().enqueue({
+          userId: oldTx.user_id,
+          entity: 'transaction',
+          action: 'update',
+          targetId: transactionId,
+          payload: dbUpdates,
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         transactions: prevTransactions,
         accounts: prevAccounts,
@@ -2692,6 +2919,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     }
 
+    if (!useOfflineQueueStore.getState().isOnline || transactionId.startsWith('temp_')) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: targetTx.user_id,
+        entity: 'transaction',
+        action: 'delete',
+        targetId: transactionId,
+        payload: {},
+      });
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
     try {
       if (isFriendPaidTx || isBorrowTx) {
         await supabase.from('borrows').delete().eq('linked_transaction_id', transactionId);
@@ -2704,6 +2943,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (error) throw error;
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: targetTx.user_id,
+          entity: 'transaction',
+          action: 'delete',
+          targetId: transactionId,
+          payload: {},
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         transactions: prevTransactions,
         accounts: prevAccounts,
@@ -3951,6 +4201,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: budgetData.user_id,
+          entity: 'budget',
+          action: 'create',
+          tempId,
+          payload: { ...budgetData },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         budgets: prevBudgets,
         budgetSummaries: prevSummaries,
@@ -4004,6 +4265,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (error) throw error;
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err) && resolvedUserId) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: resolvedUserId,
+          entity: 'budget',
+          action: 'delete',
+          targetId: budgetId,
+          payload: { category: resolvedCat, month: resolvedMonth, userId: resolvedUserId },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         budgets: prevBudgets,
         budgetSummaries: prevSummaries,
@@ -4065,25 +4337,42 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true, account: optimisticAcc };
     }
 
+    if (!useOfflineQueueStore.getState().isOnline) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: accData.user_id,
+        entity: 'account',
+        action: 'create',
+        tempId,
+        payload: { ...accData, ...meta },
+      });
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true, account: optimisticAcc };
+    }
+
     try {
-      const dbPayload = {
+      const { data, error } = await insertAccountSafe(supabase, {
         user_id: accData.user_id,
         name: accData.name,
         type: accData.type,
         current_balance: accData.current_balance,
         credit_limit: accData.credit_limit,
-      };
-
-      const { data, error } = await supabase
-        .from('accounts')
-        .insert(dbPayload)
-        .select()
-        .single();
+        billing_cycle_day: accData.billing_cycle_day,
+        payment_due_day: accData.payment_due_day,
+        current_statement_billed_due: createBilledDue ?? null,
+        current_statement_date: createStatementDate ?? null,
+        bank_preset: accData.bank_preset ?? null,
+        card_issuer: accData.card_issuer ?? null,
+        custom_icon: accData.custom_icon ?? null,
+        custom_color: accData.custom_color ?? null,
+      });
 
       if (error) throw error;
 
       const realAcc = { ...optimisticAcc, ...(data as Account) };
       saveAccountMetadata(accData.user_id, realAcc.id, meta);
+      patchProfilePreferencesSafe(supabase, accData.user_id, {
+        account_meta: { [realAcc.id]: meta },
+      }).catch(() => {});
 
       set((state) => {
         const alreadyHasReal = state.accounts.some((a) => a.id === realAcc.id);
@@ -4099,6 +4388,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       return { success: true, account: realAcc };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: accData.user_id,
+          entity: 'account',
+          action: 'create',
+          tempId,
+          payload: { ...accData, ...meta },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true, account: optimisticAcc };
+      }
       set({
         accounts: prevAccounts,
         inlineError: `Could not create account: ${err.message || 'Network error'}. Rolled back.`,
@@ -4150,51 +4450,30 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     }
 
+    const uid = targetAcc?.user_id || get().currentUserId;
     try {
-      const candidateFields = [
-        'name',
-        'type',
-        'current_balance',
-        'credit_limit',
-        'billing_cycle_day',
-        'payment_due_day',
-        'current_statement_billed_due',
-        'bank_preset',
-        'card_issuer',
-        'custom_icon',
-        'custom_color',
-      ];
-      const dbUpdates: Record<string, any> = { updated_at: new Date().toISOString() };
-      for (const field of candidateFields) {
-        if (field in updates) {
-          dbUpdates[field] = (updates as any)[field];
-        }
-      }
+      const { error } = await updateAccountSafe(supabase, accountId, updates);
+      if (error) throw error;
 
-      const { error: fullError } = await supabase
-        .from('accounts')
-        .update(dbUpdates)
-        .eq('id', accountId);
-
-      if (fullError) {
-        // If Supabase schema lacks optional metadata columns, fallback to core fields
-        const coreFields = ['name', 'type', 'current_balance', 'credit_limit'];
-        const coreUpdates: Record<string, any> = { updated_at: new Date().toISOString() };
-        for (const field of coreFields) {
-          if (field in updates) {
-            coreUpdates[field] = (updates as any)[field];
-          }
-        }
-        const { error: coreError } = await supabase
-          .from('accounts')
-          .update(coreUpdates)
-          .eq('id', accountId);
-
-        if (coreError) throw coreError;
+      if (uid && Object.keys(metaUpdates).length > 0) {
+        patchProfilePreferencesSafe(supabase, uid, {
+          account_meta: { [accountId]: metaUpdates },
+        }).catch(() => {});
       }
 
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err) && uid) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'account',
+          action: 'update',
+          targetId: accountId,
+          payload: { ...updates },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         accounts: prevAccounts,
         inlineError: `Could not update account: ${err.message || 'Network error'}`,
@@ -4223,6 +4502,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (error) throw error;
       return { success: true };
     } catch (err: any) {
+      const uid = targetAcc?.user_id || get().currentUserId;
+      if (isNetworkError(err) && uid) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'account',
+          action: 'delete',
+          targetId: accountId,
+          payload: {},
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         accounts: prevAccounts,
         inlineError: `Could not delete account: ${err.message || 'Network error'}`,
@@ -4232,10 +4523,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   },
 
   reorderAccounts: async (newAccounts: Account[]) => {
-    const deduplicated = deduplicateAccounts(newAccounts);
+    const deduplicated = deduplicateAccounts(newAccounts).map((acc, idx) => ({
+      ...acc,
+      display_order: idx,
+    }));
     set({ accounts: deduplicated });
+    persistFinanceCache(get());
     const orderIds = deduplicated.map((a) => a.id);
-    await AsyncStorage.setItem(getAccountOrderKey(get().currentUserId), JSON.stringify(orderIds)).catch(() => {});
+    const uid = get().currentUserId;
+    await AsyncStorage.setItem(getAccountOrderKey(uid), JSON.stringify(orderIds)).catch(() => {});
+    if (uid && !isGuestUser(uid)) {
+      patchProfilePreferencesSafe(supabase, uid, { account_order: orderIds }).catch(() => {});
+      Promise.all(
+        deduplicated
+          .filter((a) => !a.id.startsWith('temp_acc_'))
+          .map((a, idx) => updateAccountSafe(supabase, a.id, { display_order: idx }))
+      ).catch(() => {});
+    }
   },
 
   // Credit Card Bill Payment
@@ -4376,6 +4680,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId,
+          entity: 'cc_payment',
+          action: 'create',
+          payload: {
+            userId,
+            creditCardId,
+            fromAccountId,
+            amount: paymentAmount,
+            date: txDate,
+            note,
+          },
+        });
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
       set({
         accounts: prevAccounts,
         transactions: prevTransactions,
@@ -4405,9 +4726,36 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         return { success: false, error: 'User is not authenticated' };
       }
 
+      await useOfflineQueueStore.getState().flushQueue(userId, {
+        onTempIdResolved: (entity, tempId, realRow) => {
+          if (entity === 'account' && realRow?.id) {
+            set((state) => ({
+              accounts: deduplicateAccounts(
+                state.accounts.map((a) => (a.id === tempId ? { ...a, ...realRow } : a))
+              ),
+              transactions: state.transactions.map((t) =>
+                t.account_id === tempId ? { ...t, account_id: realRow.id } : t
+              ),
+            }));
+          } else if (entity === 'transaction' && realRow?.id) {
+            set((state) => ({
+              transactions: sortTransactionsNewestFirst(
+                deduplicateTransactions(
+                  state.transactions.map((t) => (t.id === tempId ? { ...t, ...realRow } : t))
+                )
+              ),
+            }));
+          }
+        },
+      });
+
       await get().fetchInitialData(userId);
+      await get().fetchLoans();
+      const remaining = useOfflineQueueStore
+        .getState()
+        .queue.filter((q) => q.userId === userId).length;
       const now = new Date().toISOString();
-      set({ lastSyncedAt: now, syncStatus: 'synced' });
+      set({ lastSyncedAt: now, syncStatus: remaining > 0 ? 'pending_sync' : 'synced' });
       return { success: true };
     } catch (err: any) {
       set({ syncStatus: 'error' });
@@ -4622,6 +4970,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const roundedPrincipal = Number(params.principal.toFixed(2));
 
     try {
+      if (!useOfflineQueueStore.getState().isOnline) {
+        throw new Error('Network request failed');
+      }
       const { data, error } = await supabase.rpc('create_loan', {
         p_person_name: params.person_name.trim(),
         p_type: params.type,
@@ -4632,12 +4983,48 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       });
 
       if (error) {
+        if (isNetworkError(error)) throw error;
         return { success: false, error: error.message };
       }
 
       await get().refreshLoansAndCoreData();
       return { success: true, data: data as Loan };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        const tempLoanId = `temp_loan_${Date.now()}`;
+        const optimisticLoan: Loan = {
+          id: tempLoanId,
+          user_id: uid,
+          person_name: params.person_name.trim(),
+          type: params.type,
+          principal: roundedPrincipal,
+          date: dateStr,
+          due_date: dueDateStr,
+          linked_transaction_id: null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        };
+        set((state) => ({
+          loans: [optimisticLoan, ...state.loans],
+          syncStatus: 'pending_sync',
+        }));
+        persistFinanceCache(get());
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'loan',
+          action: 'create',
+          tempId: tempLoanId,
+          payload: {
+            person_name: params.person_name.trim(),
+            type: params.type,
+            principal: roundedPrincipal,
+            date: dateStr,
+            due_date: dueDateStr,
+            account_id: params.account_id || null,
+          },
+        });
+        return { success: true, data: optimisticLoan };
+      }
       return { success: false, error: err?.message || 'Failed to create loan' };
     }
   },
@@ -4669,6 +5056,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const roundedAmount = Number(params.amount.toFixed(2));
 
     try {
+      if (!useOfflineQueueStore.getState().isOnline) {
+        throw new Error('Network request failed');
+      }
       const { data, error } = await supabase.rpc('settle_person_loans', {
         p_person_name: params.person_name.trim(),
         p_type: params.type,
@@ -4678,12 +5068,29 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       });
 
       if (error) {
+        if (isNetworkError(error)) throw error;
         return { success: false, error: error.message };
       }
 
       await get().refreshLoansAndCoreData();
       return { success: true, data: (data as LoanPayment[]) || [] };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'loan_settlement',
+          action: 'create',
+          payload: {
+            person_name: params.person_name.trim(),
+            type: params.type,
+            amount: roundedAmount,
+            date: dateStr,
+            account_id: params.account_id || null,
+          },
+        });
+        set({ syncStatus: 'pending_sync' });
+        return { success: true, data: [] };
+      }
       return { success: false, error: err?.message || 'Failed to settle loans' };
     }
   },
@@ -4721,6 +5128,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const roundedPrincipal = Number(params.principal.toFixed(2));
 
     try {
+      if (!useOfflineQueueStore.getState().isOnline || params.loan_id.startsWith('temp_loan_')) {
+        throw new Error('Network request failed');
+      }
       const { data, error } = await supabase.rpc('update_loan', {
         p_loan_id: params.loan_id,
         p_person_name: params.person_name.trim(),
@@ -4730,12 +5140,44 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       });
 
       if (error) {
+        if (isNetworkError(error)) throw error;
         return { success: false, error: error.message };
       }
 
       await get().refreshLoansAndCoreData();
       return { success: true, data: data as Loan };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        set((state) => ({
+          loans: state.loans.map((l) =>
+            l.id === params.loan_id
+              ? {
+                  ...l,
+                  person_name: params.person_name.trim(),
+                  principal: roundedPrincipal,
+                  date: dateStr,
+                  due_date: dueDateStr,
+                  updated_at: new Date().toISOString(),
+                }
+              : l
+          ),
+          syncStatus: 'pending_sync',
+        }));
+        persistFinanceCache(get());
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'loan',
+          action: 'update',
+          targetId: params.loan_id,
+          payload: {
+            person_name: params.person_name.trim(),
+            principal: roundedPrincipal,
+            date: dateStr,
+            due_date: dueDateStr,
+          },
+        });
+        return { success: true };
+      }
       return { success: false, error: err?.message || 'Failed to update loan' };
     }
   },
@@ -4759,17 +5201,36 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
+      if (!useOfflineQueueStore.getState().isOnline || loan_id.startsWith('temp_loan_')) {
+        throw new Error('Network request failed');
+      }
       const { error } = await supabase.rpc('delete_loan', {
         p_loan_id: loan_id,
       });
 
       if (error) {
+        if (isNetworkError(error)) throw error;
         return { success: false, error: error.message };
       }
 
       await get().refreshLoansAndCoreData();
       return { success: true };
     } catch (err: any) {
+      if (isNetworkError(err)) {
+        set((state) => ({
+          loans: state.loans.filter((l) => l.id !== loan_id),
+          syncStatus: 'pending_sync',
+        }));
+        persistFinanceCache(get());
+        await useOfflineQueueStore.getState().enqueue({
+          userId: uid,
+          entity: 'loan',
+          action: 'delete',
+          targetId: loan_id,
+          payload: {},
+        });
+        return { success: true };
+      }
       return { success: false, error: err?.message || 'Failed to delete loan' };
     }
   },

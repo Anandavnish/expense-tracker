@@ -36,6 +36,7 @@ import {
   DEFAULT_INCOME_CATEGORIES,
   DEFAULT_BORROW_CATEGORIES,
 } from '../../utils/categoryIcons';
+import { compareTransactionsNewestFirst } from '../../utils/transactionSort';
 
 type DateFilterOption = 'this_month' | 'last_30_days' | 'all' | 'custom';
 type CategoryTab = 'all' | 'expense' | 'income' | 'borrow';
@@ -417,7 +418,12 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
       }
     });
 
-    return order.map((d) => groups[d]);
+    return order
+      .sort((a, b) => b.localeCompare(a))
+      .map((d) => ({
+        ...groups[d],
+        data: [...groups[d].data].sort(compareTransactionsNewestFirst),
+      }));
   }, [filteredTransactions]);
 
   // Render Transaction Item using redesigned TransactionRow (memoized)
@@ -694,7 +700,6 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
             { key: 'borrow_given', label: 'Lent', color: colors.lent },
             { key: 'borrow_taken', label: 'Borrowed', color: colors.borrowed },
             { key: 'loan_repayment_received', label: 'Repaid In', color: colors.income },
-            { key: 'loan_repayment_sent', label: 'Repaid Out', color: colors.expense },
           ] as const
         ).map((item) => {
           const isAll = item.key === 'all';

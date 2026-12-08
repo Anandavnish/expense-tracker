@@ -11,6 +11,17 @@ import { useSettingsStore, getGeminiStorageKey, LEGACY_GEMINI_API_KEY_STORAGE_KE
 import { redactSensitiveFields } from './dataSanitizer';
 
 import { normalizeAndMatchCategory } from './smsParser';
+import {
+  SPENDING_OVERVIEW_SYSTEM_PROMPT,
+  cleanAndCapOverviewText,
+  normalizeSuggestedType,
+} from '../utils/aiOverview';
+
+export {
+  SPENDING_OVERVIEW_SYSTEM_PROMPT,
+  cleanAndCapOverviewText,
+  normalizeSuggestedType,
+};
 
 export interface ParsedReceiptData {
   amount: number | null;
@@ -18,6 +29,7 @@ export interface ParsedReceiptData {
   suggested_category: string;
   suggested_type: TransactionType;
   date_if_present: string | null;
+  time_if_present?: string | null;
   detected_bank_or_source?: string | null;
 }
 
@@ -40,18 +52,6 @@ export interface GeminiResponse<T> {
     | 'GENERIC_ERROR'
     | 'INSUFFICIENT_DATA';
   message?: string;
-}
-
-/**
- * Normalizes suggested transaction type from AI to app's TransactionType enum
- */
-export function normalizeSuggestedType(type?: string): TransactionType {
-  if (!type) return 'expense';
-  const lower = type.toLowerCase().trim();
-  if (lower === 'income') return 'income';
-  if (lower === 'lent' || lower === 'borrow_given') return 'borrow_given';
-  if (lower === 'borrowed' || lower === 'borrow_taken') return 'borrow_taken';
-  return 'expense';
 }
 
 /**
@@ -561,6 +561,7 @@ export async function parseReceiptWithGemini(
         suggested_category: normalizedCat,
         suggested_type: normalizeSuggestedType(edgeData.suggested_type),
         date_if_present: typeof edgeData.date_if_present === 'string' ? edgeData.date_if_present.trim() : null,
+        time_if_present: typeof edgeData.time_if_present === 'string' ? edgeData.time_if_present.trim() : null,
         detected_bank_or_source: typeof edgeData.detected_bank_or_source === 'string' ? edgeData.detected_bank_or_source.trim() : null,
       };
       return { success: true, data: parsed };
@@ -587,6 +588,7 @@ Return a STRICT JSON object with these EXACT keys:
   "suggested_category": <string, choose or match the best category from: ${userCats.join(', ')}. If it is a food/sweet/restaurant/grocery merchant like Gopal Sweet, Zomato, Swiggy, Blinkit, choose "Food">,
   "suggested_type": <string, one of: "expense", "income", "lent", "borrowed">,
   "date_if_present": <string in "YYYY-MM-DD" format, or null if no valid date found in the receipt>,
+  "time_if_present": <string in 24-hour "HH:MM:SS" or "HH:MM" format if a transaction time is visible on the receipt/message, or null if not found>,
   "detected_bank_or_source": <string, name of the payer's source bank, card, or account (e.g. "State Bank of India", "SBI", "HDFC Bank", "Fino Payments Bank", "Slice", "Paytm Bank", or account digits like "0186"), or null if not mentioned. NOTE: Extract ONLY the payer's source of funds, NOT the payee's recipient bank or VPA handle>
 }
 
@@ -626,6 +628,7 @@ Rules:
       suggested_category: normalizedDirectCat,
       suggested_type: normalizeSuggestedType(raw.suggested_type),
       date_if_present: typeof raw.date_if_present === 'string' ? raw.date_if_present.trim() : null,
+      time_if_present: typeof raw.time_if_present === 'string' ? raw.time_if_present.trim() : null,
       detected_bank_or_source: typeof raw.detected_bank_or_source === 'string' ? raw.detected_bank_or_source.trim() : null,
     };
 
@@ -1028,62 +1031,6 @@ Return a STRICT JSON object only (no markdown formatting, no explanations):
       message: err?.message || 'Error communicating with Gemini during spatial escalation.',
     };
   }
-}
-
-export const SPENDING_OVERVIEW_SYSTEM_PROMPT = `You are a candid, direct personal financial health auditor for a personal finance app. You provide a realistic, grounded, and insightful evaluation of the user's financial condition (income, expenses, net worth, debts, liquid cash, and credit health) — never sugary, generic, or blindly celebratory praise.
-
-STRICT RULES:
-- CURRENCY: All transactions and amounts are in Indian Rupees (INR). ALWAYS format currency with the Indian Rupee symbol "₹" (e.g. ₹22,211, ₹2,929). NEVER use the dollar sign "$" or "USD".
-- REALISTIC & BALANCED TONE:
-  * Provide an honest, grounded check-up on their financial health and balance sheet.
-  * If the user has high debt relative to liquid cash (debtToLiquidityRatioPercent > 50%), pending borrow obligations, negative net worth, or high credit card dues, call it out directly and pragmatically.
-  * If cashflow is positive but debt overhang is high, do NOT praise the period as great without noting the debt liability pressure.
-  * If financial health is genuinely solid (positive net worth, low/zero debt, healthy savings rate), acknowledge it factually without sugary hyperbole.
-- FINANCIAL LOGIC & ACCURACY:
-  * When totalIncome > totalExpense: Income exceeded expenses, resulting in positive net savings.
-  * When totalExpense > totalIncome: Expenses exceeded income, resulting in an operating deficit.
-  * Net Worth = Liquid Assets + Receivables (Lent) - Debts (Borrowed + Credit Card Dues).
-  * Debt obligations include friend borrows (liabilitiesBorrowed) and credit card dues (creditCardBilledDue / creditCardTotalDebt).
-  * Ensure mathematical consistency and never generate self-contradictory claims.
-- GROUNDED IN DATA: Every claim must be directly derivable from the JSON provided. Never invent a number, merchant, date, or comparison that isn't explicitly present in the input.
-- NO PRESCRIPTIVE ADVICE: Never recommend specific financial products, investments, stocks, loans, or insurance. You observe and evaluate financial standing and behavior only.
-- If this period is marked as a historical/closed period, use past tense and frame as a finalized retrospective summary.
-- If no budget is present in the data, do NOT comment on budget adherence, budget tracking, or "staying within budget".
-- Do NOT output section headers, labels, bullets, numbered lists, or prefixes (do NOT write 'STATUS:', 'AUDIT:', 'SNAPSHOT:', or 'SUMMARY:').
-- Write a clean, natural, cohesive 2-4 sentence financial audit (strictly under 110 words total) in plain language:
-  1. Financial Standing & Solvency: Synthesize cashflow (income vs spend) and balance sheet health (Net worth ₹X, liquid cash vs outstanding debts/credit card dues).
-  2. Spending & Liability Reality Check: Highlight the heaviest spending category or significant debt/borrowing exposure that requires attention.
-  3. Candid Bottom-Line Takeaway: Deliver a pragmatic, realistic observation on their current financial cushion and runway.`;
-
-/**
- * Enforces the ~120-word cap on AI overview output and sanitizes currency symbols
- */
-export function cleanAndCapOverviewText(rawText: string, maxWords: number = 120): string {
-  // Defensive guardrail: sanitize any rogue dollar signs or USD labels to Indian Rupees (₹)
-  let trimmed = rawText.trim().replace(/\$/g, '₹').replace(/\bUSD\b/g, 'INR');
-  const words = trimmed.split(/\s+/).filter(Boolean);
-  if (words.length <= maxWords) {
-    return trimmed;
-  }
-
-  // Find sentence endings before or near maxWords
-  const sentences = trimmed.match(/[^.!?]+[.!?]+/g) || [trimmed];
-  let accumulated = '';
-  for (const sentence of sentences) {
-    const candidate = (accumulated + ' ' + sentence).trim();
-    const count = candidate.split(/\s+/).filter(Boolean).length;
-    if (count <= maxWords) {
-      accumulated = candidate;
-    } else {
-      break;
-    }
-  }
-
-  if (accumulated.trim().length > 0) {
-    return accumulated.trim();
-  }
-
-  return words.slice(0, maxWords).join(' ') + '...';
 }
 
 /**

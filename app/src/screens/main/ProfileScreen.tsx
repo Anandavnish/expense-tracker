@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
   Text,
@@ -7,6 +7,7 @@ import {
   Alert,
   ActivityIndicator,
   Image,
+  Linking,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { TextInput } from 'react-native-paper';
@@ -18,6 +19,7 @@ import { useSettingsStore } from '../../store/settingsStore';
 import { TactileButton } from '../../components/TactileButton';
 import { SPACING } from '../../theme/tokens';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
+import { getCachedWebAppUrl, resolveWebAppUrl } from '../../services/appLinks';
 
 interface ProfileScreenProps {
   navigation: any;
@@ -39,6 +41,12 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
   // Syncing state
   const [isSyncingNow, setIsSyncingNow] = useState(false);
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [webAppUrl, setWebAppUrl] = useState('https://anandavnish.github.io/expense-tracker/');
+
+  useEffect(() => {
+    getCachedWebAppUrl().then(setWebAppUrl).catch(() => {});
+    resolveWebAppUrl().then(setWebAppUrl).catch(() => {});
+  }, []);
 
   // Detect provider
   const isGoogleUser =
@@ -530,6 +538,25 @@ export const ProfileScreen: React.FC<ProfileScreenProps> = ({ navigation }) => {
               {hasGeminiApiKey ? 'Manage AI Key in Settings' : 'Add Free Gemini Key in Settings'}
             </Text>
             <Ionicons name="chevron-forward" size={14} color={accent.hex} />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            onPress={async () => {
+              const target = await resolveWebAppUrl();
+              setWebAppUrl(target);
+              Linking.openURL(target).catch(() => {});
+            }}
+            onLongPress={async () => {
+              await Clipboard.setStringAsync(webAppUrl);
+              Alert.alert('Copied Web URL', webAppUrl);
+            }}
+            style={[styles.geminiSettingsLink, { borderColor: colors.border, marginTop: SPACING.sm }]}
+            activeOpacity={0.7}
+          >
+            <Text style={[styles.geminiSettingsLinkText, { color: accent.hex }]}>
+              Open Web Dashboard
+            </Text>
+            <Ionicons name="open-outline" size={14} color={accent.hex} />
           </TouchableOpacity>
         </View>
 

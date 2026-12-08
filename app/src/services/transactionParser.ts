@@ -3,6 +3,7 @@
 // Runs 100% deterministic local extraction and rule-based classification first before any AI escalation.
 
 import { TransactionType, LearnedMerchantRule } from '../types/database';
+import { normalizeTimeTo24h } from '../utils/transactionSort';
 export { redactSensitiveFields } from './dataSanitizer';
 
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
@@ -48,6 +49,7 @@ export interface ParsedTransactionResult {
   amountExtractionMethod: 'currency_regex' | 'prominence_heuristic' | 'contextual_verb' | 'none';
   upiRef: string | null;
   date: string | null;
+  time: string | null;
   merchant: string;
   normalizedMerchant: string;
   merchantConfidence: ConfidenceLevel;
@@ -466,6 +468,48 @@ export function extractTransactionDate(text: string): string | null {
     if (month >= 1 && month <= 12 && day >= 1 && day <= 31 && year >= 2020 && year <= currentYear + 1) {
       return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
     }
+  }
+
+  return null;
+}
+
+/**
+ * Extracts transaction wall-clock time from Indian banking SMS, UPI receipts, or ISO timestamps.
+ * Returns normalized 24-hour "HH:MM:SS" or null if no valid time is found.
+ */
+export function extractTransactionTime(text: string): string | null {
+  if (!text) return null;
+
+  // Pattern 1: ISO timestamp with T (e.g., "2026-09-29T14:30:00" or "2026-09-29T14:30")
+  const isoTimeMatch = text.match(/\b\d{4}-\d{2}-\d{2}[T ](\d{2}:\d{2}(?::\d{2})?)/i);
+  if (isoTimeMatch) {
+    const norm = normalizeTimeTo24h(isoTimeMatch[1]);
+    if (norm) return norm;
+  }
+
+  // Pattern 2: Explicit 12-hour format with AM/PM (e.g., "8:46 PM", "09:15:22 am", "12:05 p.m.")
+  const ampmMatch = text.match(/\b(\d{1,2}:\d{2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?))\b/i);
+  if (ampmMatch) {
+    const norm = normalizeTimeTo24h(ampmMatch[1]);
+    if (norm) return norm;
+  }
+
+  // Pattern 3: 24-hour format with contextual cue or seconds (e.g., "14:32:05", "at 20:46", "20:46 hrs", "20:46 IST")
+  const h24WithSeconds = text.match(/\b([01]?\d|2[0-3]):([0-5]\d):([0-5]\d)\b/);
+  if (h24WithSeconds) {
+    const norm = normalizeTimeTo24h(h24WithSeconds[0]);
+    if (norm) return norm;
+  }
+
+  const h24Contextual = text.match(
+    /(?:\bat\s+|,\s*|\bon\s+\S+\s+)([01]?\d|2[0-3]):([0-5]\d)\b|\b([01]?\d|2[0-3]):([0-5]\d)\s*(?:hrs?|ist)\b/i
+  );
+  if (h24Contextual) {
+    const candidate = h24Contextual[1]
+      ? `${h24Contextual[1]}:${h24Contextual[2]}`
+      : `${h24Contextual[3]}:${h24Contextual[4]}`;
+    const norm = normalizeTimeTo24h(candidate);
+    if (norm) return norm;
   }
 
   return null;
@@ -1146,8 +1190,9 @@ export function parseTransaction(input: TransactionParserInput): ParsedTransacti
   // 3. UPI Reference / UTR
   const upiRef = extractUpiReference(text);
 
-  // 4. Date Extraction (strictly normalized to ISO YYYY-MM-DD or defaults to today)
+  // 4. Date & Time Extraction (strictly normalized to ISO YYYY-MM-DD and 24h HH:MM:SS)
   const date = extractTransactionDate(text) || normalizeDateToIso('today');
+  const time = extractTransactionTime(text);
 
   // 5. Merchant Extraction & Canonical Normalization
   const merchant = extractMerchant(text);
@@ -1235,6 +1280,7 @@ export function parseTransaction(input: TransactionParserInput): ParsedTransacti
     amountExtractionMethod: amountResult.method,
     upiRef,
     date,
+    time,
     merchant,
     normalizedMerchant,
     merchantConfidence,
@@ -1310,6 +1356,7 @@ export async function parseTransactionWithPipeline(
           amountExtractionMethod: vData.amount !== null ? 'currency_regex' : 'none',
           upiRef: null,
           date: normalizeDateToIso(vData.date_if_present) || normalizeDateToIso('today'),
+          time: normalizeTimeTo24h(vData.time_if_present) || extractTransactionTime(rawTextTrimmed),
           merchant: vData.merchant_or_person || 'Unknown',
           normalizedMerchant: normMerchant,
           merchantConfidence: vData.merchant_or_person !== 'Unknown' ? 'high' : 'low',
@@ -1426,6 +1473,10 @@ export async function parseTransactionWithPipeline(
         const normDate = normalizeDateToIso(sData.transaction_datetime);
         if (normDate) {
           result.date = normDate;
+        }
+        const normTime = extractTransactionTime(sData.transaction_datetime);
+        if (normTime) {
+          result.time = normTime;
         }
       }
       if (!result.date) {

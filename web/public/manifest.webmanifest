@@ -1,0 +1,16 @@
+{
+  "name": "Expense Tracker",
+  "short_name": "ExpenseTracker",
+  "description": "Personal Finance Tracker with Offline Sync & Realtime Cloud Sync",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0C0D11",
+  "theme_color": "#0C0D11",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

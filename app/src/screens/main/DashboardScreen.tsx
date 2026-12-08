@@ -187,6 +187,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     lockMonth,
     ensureMonthlySnapshot,
     getUnlockRemainingSeconds,
+    aiOverviews,
+    saveAiOverview,
   } = useFinanceStore();
 
   const [refreshing, setRefreshing] = useState(false);
@@ -214,10 +216,17 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const [isGeneratingAiOverview, setIsGeneratingAiOverview] = useState(false);
   const [aiOverviewError, setAiOverviewError] = useState<string | null>(null);
 
-  // Load cached AI spending overview whenever selectedMonth changes
+  // Load cached AI spending overview whenever selectedMonth changes or cloud sync updates
+  const syncedOverview = aiOverviews[selectedMonth];
+
   useEffect(() => {
     let isMounted = true;
     const loadCachedAiOverview = async () => {
+      if (syncedOverview?.text) {
+        setAiOverviewText(syncedOverview.text);
+        setAiOverviewTimestamp(syncedOverview.generatedAt || null);
+        return;
+      }
       try {
         const cached = await AsyncStorage.getItem(`@finance_ai_overview_${selectedMonth}`);
         if (cached && isMounted) {
@@ -239,7 +248,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     return () => {
       isMounted = false;
     };
-  }, [selectedMonth]);
+  }, [selectedMonth, syncedOverview]);
 
   const handleConfirmDeleteBudget = async () => {
     if (!user) return;
@@ -649,7 +658,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     : 0;
 
   const budgetColor =
-    budgetPct >= 1 ? colors.alert : budgetPct > 0.8 ? colors.warning : accent.hex;
+    budgetPct >= 1 ? colors.warning : budgetPct > 0.8 ? colors.warning : accent.hex;
 
   // Category spending for selected month (excluding Credit Card Payment)
   // Matches category names case-insensitively against the user's configured list
@@ -931,10 +940,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         setAiOverviewText(res.data);
         const nowIso = new Date().toISOString();
         setAiOverviewTimestamp(nowIso);
-        await AsyncStorage.setItem(
-          `@finance_ai_overview_${selectedMonth}`,
-          JSON.stringify({ month: selectedMonth, text: res.data, generatedAt: nowIso })
-        ).catch(() => {});
+        await saveAiOverview(selectedMonth, res.data, nowIso);
       } else {
         if (res.error === 'INSUFFICIENT_DATA') {
           setAiOverviewError(res.message || 'Log a few more transactions this month to unlock an overview');
@@ -1043,8 +1049,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       const parsed = parseAccountDetails(account);
       setEditName(parsed.customName || account.name || '');
       setEditType(account.type);
-      setEditBankPreset(((account.bank_preset || parsed.preset || 'SBI') as BankPresetCode));
-      setEditCardIssuer(((account.card_issuer || parsed.issuer || 'HDFC') as CreditCardIssuerCode));
+      setEditBankPreset(((account.bank_preset || parsed.preset || (parsed.customName ? 'Custom' : 'SBI')) as BankPresetCode));
+      setEditCardIssuer(((account.card_issuer || parsed.issuer || (parsed.customName ? 'Custom' : 'HDFC')) as CreditCardIssuerCode));
       setEditCustomColor(account.custom_color || CUSTOM_COLORS[0]);
       setEditCustomIcon(
         (account.custom_icon as any) ||
@@ -1681,15 +1687,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                     width: 26,
                     height: 26,
                     borderRadius: 7,
-                    backgroundColor: `${colors.alert}15`,
-                    borderColor: `${colors.alert}30`,
+                    backgroundColor: colors.surfaceLight,
+                    borderColor: colors.border,
                     borderWidth: 1,
                     justifyContent: 'center',
                     alignItems: 'center',
                   }}
                   hitSlop={{ top: 8, bottom: 8, left: 4, right: 8 }}
                 >
-                  <Ionicons name="trash-outline" size={13} color={colors.alert} />
+                  <Ionicons name="trash-outline" size={13} color={colors.textSecondary} />
                 </TouchableOpacity>
               </View>
             ) : (
@@ -1725,7 +1731,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   <Text
                     style={[
                       TYPOGRAPHY.tabularText,
-                      { color: budgetRemaining >= 0 ? accent.hex : colors.alert },
+                      { color: budgetRemaining > 0 ? accent.hex : colors.warning },
                     ]}
                   >
                     ₹{budgetRemaining.toLocaleString('en-IN')}

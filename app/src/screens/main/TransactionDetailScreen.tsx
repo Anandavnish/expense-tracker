@@ -20,7 +20,7 @@ import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollVie
 import { TransactionType } from '../../types/database';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
 import { BankLogo } from '../../components/BankLogo';
-import { EditButton, EditIcon } from '../../components/EditButton';
+import { EditButton } from '../../components/EditButton';
 import {
   getCategoryIcon,
   getCategoryColor,
@@ -492,27 +492,7 @@ export const TransactionDetailScreen = () => {
                   Manage this from the Borrows tab
                 </Text>
               </View>
-            ) : (
-              <View style={styles.quickActionsContainer}>
-                <TouchableOpacity
-                  style={[styles.quickActionButton, { borderColor: accent.hex }]}
-                  onPress={startEditing}
-                  activeOpacity={0.7}
-                >
-                  <EditIcon size={18} color={accent.hex} />
-                  <Text style={[styles.quickActionText, { color: accent.hex }]}>Edit Details</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={[styles.quickActionButton, { borderColor: colors.alert }]}
-                  onPress={() => setDeleteModalVisible(true)}
-                  activeOpacity={0.7}
-                >
-                  <Ionicons name="trash-outline" size={18} color={colors.alert} />
-                  <Text style={[styles.quickActionText, { color: colors.alert }]}>Delete Entry</Text>
-                </TouchableOpacity>
-              </View>
-            )}
+            ) : null}
 
             {/* Structured Details Breakdown */}
             <View style={styles.sectionCard}>
@@ -1370,11 +1350,6 @@ const getStyles = (colors: ThemeColors) =>
     fontSize: 12,
     fontWeight: '700',
   },
-  quickActionsContainer: {
-    flexDirection: 'row',
-    gap: SPACING.sm,
-    marginBottom: SPACING.lg,
-  },
   linkedNoticeBox: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1388,21 +1363,6 @@ const getStyles = (colors: ThemeColors) =>
   linkedNoticeText: {
     fontSize: 13,
     fontWeight: '600',
-  },
-  quickActionButton: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: colors.surface,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingVertical: SPACING.md,
-    gap: 6,
-  },
-  quickActionText: {
-    fontSize: 13,
-    fontWeight: '700',
   },
   sectionCard: {
     backgroundColor: colors.surface,

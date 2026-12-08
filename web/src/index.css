@@ -1,0 +1,99 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg: #111113;
+  --surface: #18181B;
+  --surface-elevated: #242429;
+  --surface-card: #2E2E35;
+  --border: #2E2E35;
+  --border-subtle: #202025;
+  --text-primary: #F4F4F5;
+  --text-secondary: #A1A1AA;
+  --text-muted: #71717A;
+  --accent: #6366F1;
+  --on-accent: #FFFFFF;
+  --accent-muted: #25254B;
+  --on-accent-muted: #C7D2FE;
+  --income: #10B981;
+  --income-muted: #10B9811A;
+  --expense: #F43F5E;
+  --expense-muted: #F43F5E1A;
+  --lent: #F59E0B;
+  --lent-muted: #F59E0B1A;
+  --borrowed: #38BDF8;
+  --borrowed-muted: #38BDF81A;
+  --logo-tile-bg: #FFFFFF;
+}
+
+html.light {
+  --bg: #FAF9FB;
+  --surface: #FFFFFF;
+  --surface-elevated: #F1F1F5;
+  --surface-card: #E4E4EB;
+  --border: #E2E2E8;
+  --border-subtle: #ECECEF;
+  --text-primary: #18181B;
+  --text-secondary: #52525B;
+  --text-muted: #A1A1AA;
+  --accent: #4F46E5;
+  --on-accent: #FFFFFF;
+  --accent-muted: #EEF2FF;
+  --on-accent-muted: #3730A3;
+  --income: #059669;
+  --income-muted: #0596691A;
+  --expense: #E11D48;
+  --expense-muted: #E11D4814;
+  --lent: #D97706;
+  --lent-muted: #D9770614;
+  --borrowed: #0284C7;
+  --borrowed-muted: #0284C71A;
+  --logo-tile-bg: #FFFFFF;
+}
+
+body {
+  background-color: var(--bg);
+  color: var(--text-primary);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+@layer components {
+  .card-surface {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  }
+
+  html.light .card-surface {
+    box-shadow: 0 2px 10px rgba(39, 34, 30, 0.04);
+  }
+
+  .btn-primary {
+    background-color: var(--accent);
+    color: var(--on-accent);
+  }
+
+  .btn-soft-accent {
+    background-color: var(--accent-muted);
+    color: var(--on-accent-muted);
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+
+  .btn-soft-accent:hover {
+    filter: brightness(0.96);
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.35);
+  border-radius: 9999px;
+}

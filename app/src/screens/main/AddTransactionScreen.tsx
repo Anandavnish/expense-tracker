@@ -34,8 +34,10 @@ import {
   parseTransactionWithPipeline,
   normalizeAndMatchCategory,
   normalizeDateToIso,
+  extractTransactionTime,
   matchAccountToSource,
 } from '../../services/transactionParser';
+import { normalizeTimeTo24h } from '../../utils/transactionSort';
 import { parseReceiptWithGemini } from '../../services/geminiService';
 import { useMerchantRulesStore } from '../../store/merchantRulesStore';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
@@ -233,6 +235,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
   // OCR and Screenshot states
   const [source, setSource] = useState<TransactionSource>(params?.prefillSource || 'manual');
+  const [transactionTime, setTransactionTime] = useState<string | null>(
+    () => normalizeTimeTo24h(params?.prefillTime) || extractTransactionTime(params?.prefillRawText || '') || null
+  );
   const [isScanning, setIsScanning] = useState(Boolean(params?.isAnalyzing));
   const [extractedText, setExtractedText] = useState<string>(params?.prefillRawText || '');
   const [scannedImageUri, setScannedImageUri] = useState<string | null>(params?.imageUri || null);
@@ -311,6 +316,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       type: params.prefillType,
       accountId: params.accountId,
       date: params.prefillDate,
+      time: params.prefillTime,
       source: params.prefillSource,
       rawText: params.prefillRawText,
       imageUri: params.imageUri,
@@ -386,6 +392,14 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
     if (params.prefillDate) {
       applyPrefillDate(params.prefillDate);
+    }
+
+    if (params.prefillTime) {
+      const normTime = normalizeTimeTo24h(params.prefillTime);
+      if (normTime) setTransactionTime(normTime);
+    } else if (params.prefillRawText) {
+      const extractedT = extractTransactionTime(params.prefillRawText);
+      if (extractedT) setTransactionTime(extractedT);
     }
 
     if (params.prefillSource) {
@@ -477,6 +491,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             if (formDraft.category) setCategory(formDraft.category);
             if (formDraft.selectedAccountId) setSelectedAccountId(formDraft.selectedAccountId);
             if (formDraft.date) setDate(formDraft.date);
+            if (formDraft.transactionTime) setTransactionTime(formDraft.transactionTime);
             if (formDraft.extractedText) setExtractedText(formDraft.extractedText);
             if (formDraft.source) setSource(formDraft.source);
             if (formDraft.isPaidByFriend) setIsPaidByFriend(formDraft.isPaidByFriend);
@@ -504,6 +519,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         category,
         selectedAccountId,
         date,
+        transactionTime,
         extractedText,
         source,
         isPaidByFriend,
@@ -521,6 +537,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     category,
     selectedAccountId,
     date,
+    transactionTime,
     extractedText,
     source,
     isPaidByFriend,
@@ -633,6 +650,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
       if (parsed.date) {
         applyPrefillDate(parsed.date);
+      }
+      if (parsed.time) {
+        setTransactionTime(parsed.time);
       }
 
       // Zero defaulting: leave unselected if unmatched
@@ -753,6 +773,10 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
       if (parsed.date_if_present) {
         applyPrefillDate(parsed.date_if_present);
+      }
+      const aiTime = normalizeTimeTo24h(parsed.time_if_present) || extractTransactionTime(textToFormat);
+      if (aiTime) {
+        setTransactionTime(aiTime);
       }
 
       if (parsed.detected_bank_or_source) {
@@ -1009,6 +1033,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         category,
         note: note.trim() || null,
         date,
+        transaction_time: transactionTime,
         source,
       });
     }

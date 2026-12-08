@@ -1,6 +1,6 @@
 // src/theme/tokens.ts
 // Centralized Material Design 3 (MD3) Design Tokens for Personal Finance Tracker
-import { TextStyle } from 'react-native';
+import type { TextStyle } from 'react-native';
 
 export const SPACING = {
   xs: 4,

@@ -46,6 +46,7 @@ import {
   CURRENT_APP_VERSION,
   CURRENT_VERSION_CODE,
 } from '../../services/versionService';
+import { getCachedWebAppUrl, resolveWebAppUrl } from '../../services/appLinks';
 import { UpdatePromptModal } from '../../components/UpdatePromptModal';
 
 interface SettingsScreenProps {
@@ -113,6 +114,24 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
   const [isCheckingUpdates, setIsCheckingUpdates] = useState(false);
   const [updateRelease, setUpdateRelease] = useState<AppReleaseInfo | null>(null);
   const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [webAppUrl, setWebAppUrl] = useState<string>('https://anandavnish.github.io/expense-tracker/');
+
+  useEffect(() => {
+    getCachedWebAppUrl().then(setWebAppUrl).catch(() => {});
+    resolveWebAppUrl().then(setWebAppUrl).catch(() => {});
+  }, []);
+
+  const handleOpenWebApp = async () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+    const targetUrl = await resolveWebAppUrl();
+    setWebAppUrl(targetUrl);
+    try {
+      await Linking.openURL(targetUrl);
+    } catch {
+      await Clipboard.setStringAsync(targetUrl);
+      Alert.alert('Web App Link Copied', targetUrl);
+    }
+  };
 
   // Learned Rules & Merchants State
   const { rules, updateRuleCategory, deleteRule } = useMerchantRulesStore();
@@ -787,6 +806,33 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
             <View style={[styles.actionBadge, { backgroundColor: colors.surfaceVariant, borderColor: colors.border }]}>
               <Text style={[styles.actionBadgeText, { color: colors.textSecondary }]}>VIEW</Text>
               <Ionicons name="chevron-forward" size={12} color={colors.textSecondary} style={{ marginLeft: 2 }} />
+            </View>
+          </TouchableOpacity>
+
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
+          {/* Open Live Web Dashboard */}
+          <TouchableOpacity
+            onPress={handleOpenWebApp}
+            onLongPress={async () => {
+              await Clipboard.setStringAsync(webAppUrl);
+              Alert.alert('Copied Web URL', webAppUrl);
+            }}
+            style={styles.placeholderRow}
+            activeOpacity={0.7}
+          >
+            <View style={styles.placeholderTextCol}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={[styles.placeholderTitle, { color: colors.textPrimary }]}>Web Dashboard</Text>
+                <Ionicons name="globe-outline" size={14} color={colors.primary} />
+              </View>
+              <Text style={[styles.placeholderSub, { color: colors.textMuted }]} numberOfLines={1}>
+                {webAppUrl.replace(/^https?:\/\//, '')} • Hold to copy
+              </Text>
+            </View>
+            <View style={[styles.actionBadge, { backgroundColor: colors.primaryContainer, borderColor: colors.primary }]}>
+              <Text style={[styles.actionBadgeText, { color: colors.primary }]}>OPEN</Text>
+              <Ionicons name="open-outline" size={12} color={colors.primary} style={{ marginLeft: 3 }} />
             </View>
           </TouchableOpacity>
 

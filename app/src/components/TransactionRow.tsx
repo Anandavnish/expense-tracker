@@ -11,6 +11,7 @@ import { BankLogo } from './BankLogo';
 import { EditButton } from './EditButton';
 import { useFinanceStore } from '../store/financeStore';
 import { status as getLoanStatus } from '../utils/loans';
+import { formatTransactionDisplayTime } from '../utils/transactionSort';
 
 export interface TransactionRowProps {
   transaction: Transaction;
@@ -98,6 +99,7 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
 
   const hasCustomNote = Boolean(transaction.note?.trim());
   const displayTitle = hasCustomNote ? transaction.note!.trim() : transaction.category;
+  const displayTime = React.useMemo(() => formatTransactionDisplayTime(transaction), [transaction]);
 
   const handleCardPress = () => {
     if (onPress) {
@@ -228,6 +230,13 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
             {showDate && (
               <Text style={[styles.dateText, { color: colors.textMuted }]}>
                 {transaction.date}
+              </Text>
+            )}
+
+            {/* Time (extracted receipt/message time or entry time) */}
+            {displayTime && (
+              <Text style={[styles.dateText, { color: colors.textMuted }]}>
+                {displayTime}
               </Text>
             )}
           </View>

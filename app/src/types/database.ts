@@ -43,6 +43,7 @@ export interface Transaction {
   category: string;
   note: string | null;
   date: string; // YYYY-MM-DD
+  transaction_time?: string | null; // HH:MM:SS (24h, from receipt/message or null for entry time)
   source: TransactionSource;
   paid_by_friend?: boolean | null;
   friend_name?: string | null;
@@ -101,11 +102,43 @@ export interface Budget {
   updated_at: string;
 }
 
+export interface UserPreferences {
+  categories?: string[];
+  deleted_categories?: string[];
+  account_order?: string[];
+  account_meta?: Record<
+    string,
+    {
+      bank_preset?: string | null;
+      card_issuer?: string | null;
+      custom_icon?: string | null;
+      custom_color?: string | null;
+      billing_cycle_day?: number | null;
+      payment_due_day?: number | null;
+      current_statement_billed_due?: number | null;
+      current_statement_date?: string | null;
+    }
+  >;
+  theme_mode?: 'dark' | 'light' | 'system';
+  theme_style?: 'precision_obsidian' | 'warm_executive' | 'swiss_minimal' | 'system_wallpaper';
+  show_ai_overview?: boolean;
+}
+
 export interface Profile {
   id: string;
   gemini_api_key: string | null;
+  preferences?: UserPreferences | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface AiOverview {
+  id?: string;
+  user_id: string;
+  month: string; // YYYY-MM
+  content: string;
+  generated_at: string;
+  updated_at?: string;
 }
 
 export interface BudgetSummary {
