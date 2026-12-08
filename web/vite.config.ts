@@ -1,12 +1,17 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
+import fs from 'fs';
 import path from 'path';
 
 const stubPath = path.resolve(__dirname, './src/utils/emptyStub.ts');
+const webTsconfigRaw = fs.readFileSync(path.resolve(__dirname, './tsconfig.json'), 'utf-8');
 
 export default defineConfig({
   base: process.env.VITE_BASE_PATH || '/',
+  esbuild: {
+    tsconfigRaw: webTsconfigRaw,
+  },
   plugins: [
     react(),
     tailwindcss(),

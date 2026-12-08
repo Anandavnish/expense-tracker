@@ -21,3 +21,5 @@ yarn-error.*
 *.apk
 app/releases/
 releases/
+.vite/
+web/.vite/
