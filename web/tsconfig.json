@@ -15,10 +15,15 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "baseUrl": ".",
+    "typeRoots": ["./node_modules/@types"],
     "paths": {
       "@/*": ["./src/*"],
       "@shared/*": ["../app/src/*"],
-      "@logos/*": ["../app/assets/logos/*"]
+      "@logos/*": ["../app/assets/logos/*"],
+      "@supabase/supabase-js": ["./node_modules/@supabase/supabase-js"],
+      "react": ["./node_modules/@types/react"],
+      "react/*": ["./node_modules/@types/react/*"],
+      "csstype": ["./node_modules/csstype"]
     }
   },
   "include": ["src"]

@@ -1,6 +1,6 @@
 // src/utils/personLedger.ts
 import { Borrow, Transaction, Account } from '../types/database';
-import { parseBorrowDetails } from '../store/financeStore';
+import { parseBorrowDetails } from './financeMath';
 
 export interface PersonLedgerEntry {
   id: string;

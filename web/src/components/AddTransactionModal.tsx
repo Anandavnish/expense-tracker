@@ -6,7 +6,7 @@ import { useFinanceStore } from '../store/financeStore';
 import { useAuthStore } from '../store/authStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { useMerchantRulesStore } from '../store/merchantRulesStore';
-import { parseTransaction } from '@shared/services/transactionParser';
+import { parseTransaction } from '@shared/services/transactionParserCore';
 import { formatLocalDate } from '@shared/utils/loans';
 import { getAccountDisplay } from '@shared/constants/bankPresets';
 import { parseReceiptWithGeminiVisionWeb } from '../services/geminiService';
