@@ -43,6 +43,21 @@ import {
   isSchemaCapabilityMissing,
   SyncedAiOverviewEntry,
 } from '../utils/supabaseSync';
+import {
+  DEFAULT_INCOME_CATEGORIES_LIST,
+  mergeIncomeCategoriesWithDefaults,
+  isCreditCardPaymentTx,
+  findPairedCreditCardPayment,
+  getEffectiveAccountBalance,
+  getAccountCalibrationStatus,
+  projectCalibrationRemainingAfterTx,
+} from '../utils/financeMath';
+
+export {
+  getEffectiveAccountBalance,
+  getAccountCalibrationStatus,
+  projectCalibrationRemainingAfterTx,
+};
 
 export const getStorageKey = (userId?: string | null) => {
   return `@finance_store_cache_${userId || 'default'}_v3`;
@@ -65,11 +80,100 @@ export interface AccountMetadata {
   payment_due_day?: number | null;
   current_statement_billed_due?: number | null;
   current_statement_date?: string | null;
+  calibrated_balance?: number | null;
+  calibrated_at?: string | null;
   bank_preset?: string | null;
   card_issuer?: string | null;
   custom_icon?: string | null;
   custom_color?: string | null;
 }
+
+const mergeAccountMetaMaps = (
+  baseMap?: Record<string, AccountMetadata> | null,
+  overrideMap?: Record<string, AccountMetadata> | null
+): Record<string, AccountMetadata> => {
+  const merged: Record<string, AccountMetadata> = {};
+  const ids = new Set([
+    ...Object.keys(baseMap || {}),
+    ...Object.keys(overrideMap || {}),
+  ]);
+  for (const id of ids) {
+    merged[id] = { ...(baseMap?.[id] || {}), ...(overrideMap?.[id] || {}) };
+  }
+  return merged;
+};
+
+const applyAccountMeta = (acc: Account, meta?: AccountMetadata | null): Account => {
+  if (!meta) return acc;
+  return {
+    ...acc,
+    billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
+    payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
+    current_statement_billed_due:
+      acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
+    current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
+    calibrated_balance:
+      acc.calibrated_balance !== undefined ? acc.calibrated_balance : meta.calibrated_balance ?? null,
+    calibrated_at:
+      acc.calibrated_at !== undefined ? acc.calibrated_at : meta.calibrated_at ?? null,
+    bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
+    card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
+    custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
+    custom_color: acc.custom_color ?? meta.custom_color ?? null,
+  };
+};
+
+const stripCompletedCalibrations = (
+  accounts: Account[]
+): { accounts: Account[]; clearedIds: string[] } => {
+  const clearedIds: string[] = [];
+  const nextAccounts = accounts.map((acc) => {
+    if (
+      acc.calibrated_balance !== undefined &&
+      acc.calibrated_balance !== null &&
+      !isNaN(Number(acc.calibrated_balance)) &&
+      toPaise(Number(acc.calibrated_balance)) === toPaise(Number(acc.current_balance || 0))
+    ) {
+      clearedIds.push(acc.id);
+      return { ...acc, calibrated_balance: null, calibrated_at: null };
+    }
+    return acc;
+  });
+  return { accounts: nextAccounts, clearedIds };
+};
+
+const persistClearedCalibrations = (
+  clearedIds: string[],
+  accounts: Account[],
+  fallbackUserId?: string | null
+) => {
+  if (clearedIds.length === 0) return;
+  const clearPatch = { calibrated_balance: null, calibrated_at: null };
+  for (const id of clearedIds) {
+    const target = accounts.find((a) => a.id === id);
+    const uid = target?.user_id || fallbackUserId;
+    saveAccountMetadata(uid, id, clearPatch);
+    if (uid && !id.startsWith('temp_acc_')) {
+      if (!useOfflineQueueStore.getState().isOnline) {
+        useOfflineQueueStore
+          .getState()
+          .enqueue({
+            userId: uid,
+            entity: 'account',
+            action: 'update',
+            targetId: id,
+            payload: clearPatch,
+          })
+          .catch(() => {});
+      } else {
+        updateAccountSafe(supabase, id, clearPatch).catch(() => {});
+        patchProfilePreferencesSafe(supabase, uid, {
+          account_meta: { [id]: clearPatch },
+        }).catch(() => {});
+      }
+    }
+  }
+};
 
 // Module-level in-memory metadata cache to guarantee metadata is NEVER lost or stripped
 // even across realtime database events, account clones, or optimistic mutations.
@@ -153,8 +257,8 @@ export const loadAllAccountMetadata = async (
     ]);
     const parsed = raw ? JSON.parse(raw) : {};
     const parsedGlobal = globalRaw ? JSON.parse(globalRaw) : {};
-    const merged = { ...parsedGlobal, ...parsed };
-    inMemoryAccountMetadata = { ...inMemoryAccountMetadata, ...merged };
+    const merged = mergeAccountMetaMaps(parsedGlobal, parsed);
+    inMemoryAccountMetadata = mergeAccountMetaMaps(inMemoryAccountMetadata, merged);
     return merged;
   } catch {
     return inMemoryAccountMetadata;
@@ -280,6 +384,14 @@ export const getDeletedCategoriesKey = (userId?: string | null) => {
   return `@finance_deleted_categories_${userId || 'default'}_v1`;
 };
 
+export const getIncomeCategoriesKey = (userId?: string | null) => {
+  return `@finance_income_categories_${userId || 'default'}_v1`;
+};
+
+export const getDeletedIncomeCategoriesKey = (userId?: string | null) => {
+  return `@finance_deleted_income_categories_${userId || 'default'}_v1`;
+};
+
 export const DEFAULT_STUDENT_CATEGORIES = [
   'Food',
   'Travel',
@@ -403,7 +515,7 @@ export const calculateNetWorth = (
     (a) => a.type === 'bank' || a.type === 'cash'
   );
   const liquidTotal = liquidAccounts.reduce(
-    (sum, a) => sum + Number(a.current_balance || 0),
+    (sum, a) => sum + getEffectiveAccountBalance(a),
     0
   );
 
@@ -431,7 +543,7 @@ export const calculateNetWorth = (
 
   const creditAccounts = accounts.filter((a) => a.type === 'credit_card');
   const totalCreditDebt = creditAccounts.reduce(
-    (sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))),
+    (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
     0
   );
 
@@ -526,7 +638,6 @@ export const calculateCreditCardCycleDues = (
   transactions: Transaction[],
   refDateStr?: string
 ): CreditCardCycleDues => {
-  const totalDues = Math.abs(Math.min(0, Number(card.current_balance || 0)));
   const meta = inMemoryAccountMetadata[card.id];
   const rawBDay = card.billing_cycle_day ?? meta?.billing_cycle_day;
   const rawPDay = card.payment_due_day ?? meta?.payment_due_day;
@@ -535,6 +646,10 @@ export const calculateCreditCardCycleDues = (
 
   const currentMonthFirstDay = `${getCurrentMonthString()}-01`;
   const isPastMonthSnapshot = Boolean(refDateStr && refDateStr < currentMonthFirstDay);
+  const effectiveBal = isPastMonthSnapshot
+    ? Number(card.current_balance || 0)
+    : getEffectiveAccountBalance(card);
+  const totalDues = Math.abs(Math.min(0, effectiveBal));
 
   if (isPastMonthSnapshot) {
     return {
@@ -721,7 +836,12 @@ export const getHistoricalAccountBalances = (
 ): Account[] => {
   const currentMonth = getCurrentMonthString();
   if (month > currentMonth) {
-    return accounts.map((acc) => ({ ...acc, current_balance: 0 }));
+    return accounts.map((acc) => ({
+      ...acc,
+      current_balance: 0,
+      calibrated_balance: null,
+      calibrated_at: null,
+    }));
   }
   if (month === currentMonth) {
     return accounts;
@@ -764,6 +884,8 @@ export const getHistoricalAccountBalances = (
       return {
         ...acc,
         current_balance: 0,
+        calibrated_balance: null,
+        calibrated_at: null,
       };
     }
 
@@ -772,6 +894,8 @@ export const getHistoricalAccountBalances = (
     return {
       ...acc,
       current_balance: closingBalance,
+      calibrated_balance: null,
+      calibrated_at: null,
     };
   });
 };
@@ -951,6 +1075,7 @@ interface FinanceState {
   budgetSummaries: BudgetSummary[];
   selectedMonth: string; // 'YYYY-MM'
   categories: string[];
+  incomeCategories: string[];
   currentUserId: string | null;
   isInitialLoading: boolean;
   inlineError: string | null;
@@ -979,6 +1104,18 @@ interface FinanceState {
   reorderCategories: (categories: string[]) => void;
   resetCategoriesToDefault: () => void;
   removeCategory: (
+    category: string
+  ) => Promise<{ success: boolean; error?: string }>;
+
+  // Income category management
+  addIncomeCategory: (category: string) => void;
+  updateIncomeCategory: (
+    oldCategory: string,
+    newCategory: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  reorderIncomeCategories: (categories: string[]) => void;
+  resetIncomeCategoriesToDefault: () => void;
+  removeIncomeCategory: (
     category: string
   ) => Promise<{ success: boolean; error?: string }>;
 
@@ -1088,6 +1225,15 @@ interface FinanceState {
     updates: Partial<Omit<Account, 'id' | 'user_id' | 'created_at' | 'updated_at'>>
   ) => Promise<{ success: boolean; error?: string }>;
 
+  calibrateAccountBalance: (
+    accountId: string,
+    latestRealBalance: number
+  ) => Promise<{ success: boolean; autoCleared?: boolean; error?: string }>;
+
+  clearAccountCalibration: (
+    accountId: string
+  ) => Promise<{ success: boolean; error?: string }>;
+
   deleteAccountOptimistic: (
     accountId: string
   ) => Promise<{ success: boolean; error?: string }>;
@@ -1104,6 +1250,19 @@ interface FinanceState {
     userId: string,
     date?: string,
     note?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  updateCreditCardPaymentPair: (params: {
+    bankTxId: string;
+    cardTxId: string;
+    fromAccountId: string;
+    creditCardId: string;
+    amount: number;
+    date: string;
+    note?: string | null;
+  }) => Promise<{ success: boolean; error?: string }>;
+  deleteCreditCardPaymentPair: (
+    bankTxId: string,
+    cardTxId: string
   ) => Promise<{ success: boolean; error?: string }>;
 
   // Loans v2 Actions
@@ -1212,6 +1371,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   budgetSummaries: [],
   selectedMonth: getCurrentMonthString(), // 'YYYY-MM'
   categories: DEFAULT_STUDENT_CATEGORIES,
+  incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
   currentUserId: null,
   isInitialLoading: true,
   inlineError: null,
@@ -1373,11 +1533,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       set({ currentUserId: effectiveUserId });
       useOfflineQueueStore.getState().loadQueue(effectiveUserId).catch(() => {});
 
-      const [cached, cachedCats, cachedOrder, cachedDeleted] = await Promise.all([
+      const [cached, cachedCats, cachedOrder, cachedDeleted, cachedIncomeCats, cachedDeletedIncome] = await Promise.all([
         AsyncStorage.getItem(getStorageKey(effectiveUserId)),
         AsyncStorage.getItem(getCategoriesKey(effectiveUserId)),
         AsyncStorage.getItem(getAccountOrderKey(effectiveUserId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(effectiveUserId)),
+        AsyncStorage.getItem(getIncomeCategoriesKey(effectiveUserId)),
+        AsyncStorage.getItem(getDeletedIncomeCategoriesKey(effectiveUserId)),
       ]);
 
       let parsedCustomCats: string[] | null = null;
@@ -1400,6 +1562,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         } catch {}
       }
 
+      let parsedIncomeCats: string[] | null = null;
+      if (cachedIncomeCats) {
+        try {
+          const parsed = JSON.parse(cachedIncomeCats);
+          if (Array.isArray(parsed)) parsedIncomeCats = parsed;
+        } catch {}
+      }
+
+      let parsedDeletedIncomeCats: string[] = [];
+      if (cachedDeletedIncome) {
+        try {
+          const parsed = JSON.parse(cachedDeletedIncome);
+          if (Array.isArray(parsed)) parsedDeletedIncomeCats = parsed;
+        } catch {}
+      }
+      const incomeCategories = mergeIncomeCategoriesWithDefaults(parsedIncomeCats, parsedDeletedIncomeCats);
+
       let orderIds: string[] | null = null;
       if (cachedOrder) {
         try {
@@ -1414,22 +1593,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         const rawAccounts = ((parsed.accounts || []) as Account[]).filter(
           (a) => a.user_id === effectiveUserId
         );
-        const accountsWithMeta = rawAccounts.map((acc) => {
-          const meta = metaMap[acc.id];
-          if (!meta) return acc;
-          return {
-            ...acc,
-            billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
-            payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
-            current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
-          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
-            bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
-            card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
-            custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
-            custom_color: acc.custom_color ?? meta.custom_color ?? null,
-          };
-        });
-        const accounts = sortAccountsByOrder(deduplicateAccounts(accountsWithMeta), orderIds);
+        const accountsWithMeta = rawAccounts.map((acc) => applyAccountMeta(acc, metaMap[acc.id]));
+        const { accounts: reconciledCachedAccounts } = stripCompletedCalibrations(accountsWithMeta);
+        const accounts = sortAccountsByOrder(deduplicateAccounts(reconciledCachedAccounts), orderIds);
 
         const rawTransactions = deduplicateTransactions(
           ((parsed.transactions || []) as Transaction[]).filter(
@@ -1472,6 +1638,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           budgets,
           budgetSummaries: parsed.budgetSummaries || [],
           categories,
+          incomeCategories,
           selectedMonth: getCurrentMonthString(),
           isInitialLoading: false,
         });
@@ -1479,6 +1646,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         AsyncStorage.setItem(
           getCategoriesKey(effectiveUserId),
           JSON.stringify(categories)
+        ).catch(() => {});
+        AsyncStorage.setItem(
+          getIncomeCategoriesKey(effectiveUserId),
+          JSON.stringify(incomeCategories)
         ).catch(() => {});
       } else {
         const categories = mergeCategoriesWithDefaults(
@@ -1496,6 +1667,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           budgets: [],
           budgetSummaries: [],
           categories,
+          incomeCategories,
           selectedMonth: getCurrentMonthString(),
           isInitialLoading: false,
         });
@@ -1503,6 +1675,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         AsyncStorage.setItem(
           getCategoriesKey(effectiveUserId),
           JSON.stringify(categories)
+        ).catch(() => {});
+        AsyncStorage.setItem(
+          getIncomeCategoriesKey(effectiveUserId),
+          JSON.stringify(incomeCategories)
         ).catch(() => {});
       }
     } catch {
@@ -1549,7 +1725,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     // Update transactions in unlocked months
     const txsToUpdate: Transaction[] = [];
     const updatedTransactions = state.transactions.map((tx) => {
-      if (tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
+      if (tx.type === 'expense' && tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
         const txMonth = (tx.date || '').substring(0, 7);
         const isLocked = state.isMonthLocked(txMonth);
         if (!isLocked) {
@@ -1700,7 +1876,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     // Transactions in past locked months ("past month means locked") MUST retain their category!
     const txsToUpdate: Transaction[] = [];
     const updatedTransactions = state.transactions.map((tx) => {
-      if (tx.category && tx.category.trim().toLowerCase() === cleanTarget.toLowerCase()) {
+      if (tx.type === 'expense' && tx.category && tx.category.trim().toLowerCase() === cleanTarget.toLowerCase()) {
         const txMonth = (tx.date || '').substring(0, 7);
         const isLocked = state.isMonthLocked(txMonth);
         if (!isLocked) {
@@ -1807,6 +1983,215 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
   },
 
+  addIncomeCategory: (category: string) => {
+    const trimmed = category.trim();
+    if (!trimmed || trimmed.toLowerCase() === 'credit card payment') return;
+    const current = get().incomeCategories;
+    if (current.some((c) => c.toLowerCase() === trimmed.toLowerCase())) return;
+    const updated = [...current, trimmed];
+    set({ incomeCategories: updated });
+    const userId = get().currentUserId;
+    AsyncStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(updated)).catch(() => {});
+    AsyncStorage.getItem(getDeletedIncomeCategoriesKey(userId)).then((stored) => {
+      if (stored) {
+        try {
+          const list: string[] = JSON.parse(stored);
+          const filtered = list.filter((c) => c.toLowerCase() !== trimmed.toLowerCase());
+          AsyncStorage.setItem(getDeletedIncomeCategoriesKey(userId), JSON.stringify(filtered)).catch(() => {});
+          if (userId && !isGuestUser(userId)) {
+            patchProfilePreferencesSafe(supabase, userId, {
+              income_categories: updated,
+              deleted_income_categories: filtered,
+            }).catch(() => {});
+          }
+        } catch {}
+      } else if (userId && !isGuestUser(userId)) {
+        patchProfilePreferencesSafe(supabase, userId, { income_categories: updated }).catch(() => {});
+      }
+    }).catch(() => {});
+  },
+
+  updateIncomeCategory: async (oldCategory: string, newCategory: string) => {
+    const trimmed = newCategory.trim();
+    if (!trimmed || trimmed.toLowerCase() === oldCategory.toLowerCase()) return { success: true };
+    if (trimmed.toLowerCase() === 'credit card payment') {
+      return { success: false, error: 'Credit Card Payment is a reserved transfer category' };
+    }
+
+    const state = get();
+    const updatedCategories = state.incomeCategories.map((c) =>
+      c.toLowerCase() === oldCategory.toLowerCase() ? trimmed : c
+    );
+
+    const txsToUpdate: Transaction[] = [];
+    const updatedTransactions = state.transactions.map((tx) => {
+      if (tx.type === 'income' && tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
+        const txMonth = (tx.date || '').substring(0, 7);
+        if (!state.isMonthLocked(txMonth)) {
+          txsToUpdate.push(tx);
+          return { ...tx, category: trimmed };
+        }
+      }
+      return tx;
+    });
+
+    set({
+      incomeCategories: updatedCategories,
+      transactions: updatedTransactions,
+    });
+
+    const userId = state.currentUserId;
+    persistFinanceCache(get());
+    AsyncStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { income_categories: updatedCategories }).catch(() => {});
+    }
+
+    AsyncStorage.getItem(getDeletedIncomeCategoriesKey(userId)).then((stored) => {
+      if (stored) {
+        try {
+          const list: string[] = JSON.parse(stored);
+          const filtered = list.filter((c) => c.toLowerCase() !== trimmed.toLowerCase());
+          AsyncStorage.setItem(getDeletedIncomeCategoriesKey(userId), JSON.stringify(filtered)).catch(() => {});
+        } catch {}
+      }
+    }).catch(() => {});
+
+    try {
+      const rulesStore = useMerchantRulesStore.getState();
+      const rulesToUpdate = rulesStore.rules.filter(
+        (r) => r.transaction_type === 'income' && r.category.toLowerCase() === oldCategory.toLowerCase()
+      );
+      for (const r of rulesToUpdate) {
+        rulesStore.updateRuleCategory(r.merchant_name, trimmed).catch(() => {});
+      }
+    } catch {}
+
+    if (isGuestUser(userId) || !userId) return { success: true };
+
+    try {
+      if (txsToUpdate.length > 0) {
+        await supabase
+          .from('transactions')
+          .update({ category: trimmed })
+          .in('id', txsToUpdate.map((t) => t.id));
+      }
+      return { success: true };
+    } catch (err: any) {
+      console.warn('[updateIncomeCategory] Supabase sync error:', err.message);
+      return { success: true };
+    }
+  },
+
+  reorderIncomeCategories: (incomeCategories: string[]) => {
+    set({ incomeCategories });
+    const userId = get().currentUserId;
+    AsyncStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(incomeCategories)).catch(() => {});
+    persistFinanceCache(get());
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { income_categories: incomeCategories }).catch(() => {});
+    }
+  },
+
+  resetIncomeCategoriesToDefault: () => {
+    const defaults = [...DEFAULT_INCOME_CATEGORIES_LIST];
+    set({ incomeCategories: defaults });
+    const userId = get().currentUserId;
+    AsyncStorage.removeItem(getIncomeCategoriesKey(userId)).catch(() => {});
+    AsyncStorage.removeItem(getDeletedIncomeCategoriesKey(userId)).catch(() => {});
+    persistFinanceCache(get());
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, {
+        income_categories: defaults,
+        deleted_income_categories: [],
+      }).catch(() => {});
+    }
+  },
+
+  removeIncomeCategory: async (category: string) => {
+    const cleanTarget = category.trim();
+    if (!cleanTarget) return { success: false, error: 'Category name is required' };
+    if (cleanTarget.toLowerCase() === 'other' || cleanTarget.toLowerCase() === 'others') {
+      return { success: false, error: 'The fallback category cannot be deleted' };
+    }
+
+    const state = get();
+    const existingFallback = state.incomeCategories.find(
+      (c) => c.toLowerCase() === 'others' || c.toLowerCase() === 'other'
+    );
+    const fallbackCat = existingFallback || 'Other';
+
+    const updatedCategories = state.incomeCategories.filter(
+      (c) => c.toLowerCase() !== cleanTarget.toLowerCase()
+    );
+    if (!updatedCategories.some((c) => c.toLowerCase() === fallbackCat.toLowerCase())) {
+      updatedCategories.push(fallbackCat);
+    }
+
+    const txsToUpdate: Transaction[] = [];
+    const updatedTransactions = state.transactions.map((tx) => {
+      if (tx.type === 'income' && tx.category && tx.category.trim().toLowerCase() === cleanTarget.toLowerCase()) {
+        const txMonth = (tx.date || '').substring(0, 7);
+        if (!state.isMonthLocked(txMonth)) {
+          txsToUpdate.push(tx);
+          return { ...tx, category: fallbackCat };
+        }
+      }
+      return tx;
+    });
+
+    set({
+      incomeCategories: updatedCategories,
+      transactions: updatedTransactions,
+    });
+
+    const userId = state.currentUserId;
+    persistFinanceCache(get());
+    AsyncStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, { income_categories: updatedCategories }).catch(() => {});
+    }
+
+    AsyncStorage.getItem(getDeletedIncomeCategoriesKey(userId)).then((stored) => {
+      const list: string[] = stored ? JSON.parse(stored) : [];
+      if (!list.some((c) => c.toLowerCase() === cleanTarget.toLowerCase())) {
+        list.push(cleanTarget.toLowerCase());
+        AsyncStorage.setItem(getDeletedIncomeCategoriesKey(userId), JSON.stringify(list)).catch(() => {});
+      }
+      if (userId && !isGuestUser(userId)) {
+        patchProfilePreferencesSafe(supabase, userId, {
+          income_categories: updatedCategories,
+          deleted_income_categories: list,
+        }).catch(() => {});
+      }
+    }).catch(() => {});
+
+    try {
+      const rulesStore = useMerchantRulesStore.getState();
+      const rulesToUpdate = rulesStore.rules.filter(
+        (r) => r.transaction_type === 'income' && r.category.toLowerCase() === cleanTarget.toLowerCase()
+      );
+      for (const r of rulesToUpdate) {
+        rulesStore.updateRuleCategory(r.merchant_name, fallbackCat).catch(() => {});
+      }
+    } catch {}
+
+    if (isGuestUser(userId) || !userId) return { success: true };
+
+    try {
+      if (txsToUpdate.length > 0) {
+        await supabase
+          .from('transactions')
+          .update({ category: fallbackCat })
+          .in('id', txsToUpdate.map((t) => t.id));
+      }
+      return { success: true };
+    } catch (err: any) {
+      console.warn('[removeIncomeCategory] Supabase sync error:', err.message);
+      return { success: true };
+    }
+  },
+
   fetchInitialData: async (userId: string) => {
     const month = getCurrentMonthString();
     set({ currentUserId: userId, selectedMonth: month });
@@ -1830,6 +2215,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         cachedOrder,
         cachedCats,
         cachedDeleted,
+        cachedIncomeCats,
+        cachedDeletedIncome,
         profilePrefs,
         remoteAiOverviews,
       ] = await Promise.all([
@@ -1882,6 +2269,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         AsyncStorage.getItem(getAccountOrderKey(userId)),
         AsyncStorage.getItem(getCategoriesKey(userId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(userId)),
+        AsyncStorage.getItem(getIncomeCategoriesKey(userId)),
+        AsyncStorage.getItem(getDeletedIncomeCategoriesKey(userId)),
         fetchProfilePreferencesSafe(supabase, userId),
         fetchAiOverviewsSafe(supabase, userId),
       ]);
@@ -1919,26 +2308,34 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         } catch {}
       }
 
+      let parsedIncomeCats: string[] | null = null;
+      if (profilePrefs?.income_categories && Array.isArray(profilePrefs.income_categories) && profilePrefs.income_categories.length > 0) {
+        parsedIncomeCats = profilePrefs.income_categories;
+      } else if (cachedIncomeCats) {
+        try {
+          const parsed = JSON.parse(cachedIncomeCats);
+          if (Array.isArray(parsed)) parsedIncomeCats = parsed;
+        } catch {}
+      }
+
+      let parsedDeletedIncomeCats: string[] = [];
+      if (profilePrefs?.deleted_income_categories && Array.isArray(profilePrefs.deleted_income_categories)) {
+        parsedDeletedIncomeCats = profilePrefs.deleted_income_categories;
+      } else if (cachedDeletedIncome) {
+        try {
+          const parsed = JSON.parse(cachedDeletedIncome);
+          if (Array.isArray(parsed)) parsedDeletedIncomeCats = parsed;
+        } catch {}
+      }
+
       const localMetaMap = await loadAllAccountMetadata(userId);
       const remoteMetaMap = profilePrefs?.account_meta || {};
-      const metaMap = { ...localMetaMap, ...remoteMetaMap };
+      const metaMap = mergeAccountMetaMaps(localMetaMap, remoteMetaMap);
       const rawAccounts = (accountsRes.data as Account[]) || [];
-      const accountsWithMeta = rawAccounts.map((acc) => {
-        const meta = metaMap[acc.id];
-        if (!meta) return acc;
-        return {
-          ...acc,
-          billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
-          payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
-          current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
-          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
-          bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
-          card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
-          custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
-          custom_color: acc.custom_color ?? meta.custom_color ?? null,
-        };
-      });
-      const accounts = sortAccountsByOrder(deduplicateAccounts(accountsWithMeta), orderIds);
+      const accountsWithMeta = rawAccounts.map((acc) => applyAccountMeta(acc, metaMap[acc.id]));
+      const { accounts: reconciledAccounts, clearedIds: initialClearedIds } =
+        stripCompletedCalibrations(accountsWithMeta);
+      const accounts = sortAccountsByOrder(deduplicateAccounts(reconciledAccounts), orderIds);
       const rawTransactions = deduplicateTransactions((txRes.data as Transaction[]) || []);
       const borrows = (borrowsRes.data as Borrow[]) || [];
       const loans = (!loansRes.error && (loansRes.data as Loan[])) || [];
@@ -1954,6 +2351,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         budgets,
         parsedCustomCats ? null : get().categories,
         parsedDeletedCats
+      );
+
+      const incomeCategories = mergeIncomeCategoriesWithDefaults(
+        parsedIncomeCats,
+        parsedDeletedIncomeCats
       );
 
       // Auto-carry budget limits if current month budgets are empty
@@ -2017,11 +2419,16 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         budgets,
         budgetSummaries,
         categories,
+        incomeCategories,
         aiOverviews: { ...get().aiOverviews, ...(remoteAiOverviews || {}) },
         isInitialLoading: false,
         syncStatus: 'synced',
         lastSyncedAt: new Date().toISOString(),
       });
+
+      if (initialClearedIds.length > 0) {
+        persistClearedCalibrations(initialClearedIds, accounts, userId);
+      }
 
       if (profilePrefs) {
         useSettingsStore.getState().applySyncedPreferences(profilePrefs);
@@ -2040,6 +2447,14 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       AsyncStorage.setItem(
         getCategoriesKey(userId),
         JSON.stringify(categories)
+      ).catch(() => {});
+      AsyncStorage.setItem(
+        getIncomeCategoriesKey(userId),
+        JSON.stringify(incomeCategories)
+      ).catch(() => {});
+      AsyncStorage.setItem(
+        getDeletedIncomeCategoriesKey(userId),
+        JSON.stringify(parsedDeletedIncomeCats)
       ).catch(() => {});
 
       AsyncStorage.setItem(
@@ -2105,6 +2520,14 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                           payment_due_day: tempMatch.payment_due_day ?? newAcc.payment_due_day ?? null,
                           current_statement_billed_due:
                             tempMatch.current_statement_billed_due ?? newAcc.current_statement_billed_due ?? null,
+                          calibrated_balance:
+                            newAcc.calibrated_balance !== undefined
+                              ? newAcc.calibrated_balance
+                              : tempMatch.calibrated_balance ?? null,
+                          calibrated_at:
+                            newAcc.calibrated_at !== undefined
+                              ? newAcc.calibrated_at
+                              : tempMatch.calibrated_at ?? null,
                           bank_preset: tempMatch.bank_preset ?? newAcc.bank_preset ?? null,
                           card_issuer: tempMatch.card_issuer ?? newAcc.card_issuer ?? null,
                           custom_icon: tempMatch.custom_icon ?? newAcc.custom_icon ?? null,
@@ -2124,13 +2547,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             const meta = inMemoryAccountMetadata[updatedAcc.id] || {};
             set((state) => {
               const existingAcc = state.accounts.find((a) => a.id === updatedAcc.id);
+              const mapped = state.accounts.map((a) => {
+                if (a.id !== updatedAcc.id) return a;
+                return mergeAccountMetadataPreferRemote(updatedAcc, meta, existingAcc ?? a);
+              });
+              const { accounts: reconciled } = stripCompletedCalibrations(mapped);
               return {
-                accounts: deduplicateAccounts(
-                  state.accounts.map((a) => {
-                    if (a.id !== updatedAcc.id) return a;
-                    return mergeAccountMetadataPreferRemote(updatedAcc, meta, existingAcc ?? a);
-                  })
-                ),
+                accounts: deduplicateAccounts(reconciled),
               };
             });
             saveAccountMetadata(userId, updatedAcc.id, {
@@ -2138,6 +2561,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
               ...(updatedAcc.payment_due_day !== undefined ? { payment_due_day: updatedAcc.payment_due_day } : {}),
               ...(updatedAcc.current_statement_billed_due !== undefined ? { current_statement_billed_due: updatedAcc.current_statement_billed_due } : {}),
               ...(updatedAcc.current_statement_date !== undefined ? { current_statement_date: updatedAcc.current_statement_date } : {}),
+              ...(updatedAcc.calibrated_balance !== undefined ? { calibrated_balance: updatedAcc.calibrated_balance } : {}),
+              ...(updatedAcc.calibrated_at !== undefined ? { calibrated_at: updatedAcc.calibrated_at } : {}),
               ...(updatedAcc.bank_preset !== undefined ? { bank_preset: updatedAcc.bank_preset } : {}),
               ...(updatedAcc.card_issuer !== undefined ? { card_issuer: updatedAcc.card_issuer } : {}),
               ...(updatedAcc.custom_icon !== undefined ? { custom_icon: updatedAcc.custom_icon } : {}),
@@ -2324,6 +2749,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             set({ categories: prefs.categories });
             AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(prefs.categories)).catch(() => {});
           }
+          if (Array.isArray(prefs.deleted_income_categories)) {
+            AsyncStorage.setItem(
+              getDeletedIncomeCategoriesKey(userId),
+              JSON.stringify(prefs.deleted_income_categories)
+            ).catch(() => {});
+          }
+          if (Array.isArray(prefs.income_categories) && prefs.income_categories.length > 0) {
+            const nextIncomeCats = mergeIncomeCategoriesWithDefaults(
+              prefs.income_categories,
+              Array.isArray(prefs.deleted_income_categories) ? prefs.deleted_income_categories : []
+            );
+            set({ incomeCategories: nextIncomeCats });
+            AsyncStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(nextIncomeCats)).catch(() => {});
+          }
           if (Array.isArray(prefs.account_order)) {
             AsyncStorage.setItem(getAccountOrderKey(userId), JSON.stringify(prefs.account_order)).catch(() => {});
             set((state) => ({
@@ -2336,13 +2775,15 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                 saveAccountMetadata(userId, accId, m as AccountMetadata);
               }
             }
-            set((state) => ({
-              accounts: state.accounts.map((acc) => {
+            set((state) => {
+              const mapped = state.accounts.map((acc) => {
                 const m = prefs.account_meta[acc.id];
                 if (!m) return acc;
                 return { ...acc, ...m };
-              }),
-            }));
+              });
+              const { accounts: reconciled } = stripCompletedCalibrations(mapped);
+              return { accounts: reconciled };
+            });
           }
           persistFinanceCache(get());
         }
@@ -2414,34 +2855,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             current_statement_date: nextStatementDate,
           });
         }
-        return {
-          ...acc,
-          billing_cycle_day: acc.billing_cycle_day ?? meta?.billing_cycle_day ?? null,
-          payment_due_day: acc.payment_due_day ?? meta?.payment_due_day ?? null,
-          bank_preset: acc.bank_preset ?? meta?.bank_preset ?? null,
-          card_issuer: acc.card_issuer ?? meta?.card_issuer ?? null,
-          custom_icon: acc.custom_icon ?? meta?.custom_icon ?? null,
-          custom_color: acc.custom_color ?? meta?.custom_color ?? null,
-          current_balance: Number(acc.current_balance) + delta,
-          current_statement_billed_due: nextBilled,
-          current_statement_date: nextStatementDate,
-        };
+        return applyAccountMeta(
+          {
+            ...acc,
+            current_balance: Number(acc.current_balance) + delta,
+            current_statement_billed_due: nextBilled,
+            current_statement_date: nextStatementDate,
+          },
+          meta
+        );
       }
-      if (meta) {
-        return {
-          ...acc,
-          billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
-          payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
-          current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
-          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
-          bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
-          card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
-          custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
-          custom_color: acc.custom_color ?? meta.custom_color ?? null,
-        };
-      }
-      return acc;
+      return applyAccountMeta(acc, meta);
     });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
 
     const updatedSummaries = prevSummaries.map((bs) => {
       if (txData.type === 'expense') {
@@ -2464,7 +2891,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     set({
       transactions: sortTransactionsNewestFirst([optimisticTx, ...prevTransactions]),
-      accounts: updatedAccounts,
+      accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       inlineError: null,
     });
@@ -2496,6 +2923,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         tempId,
         payload: { ...txData },
       });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, txData.user_id);
       set({ syncStatus: 'pending_sync', inlineError: null });
       return { success: true };
     }
@@ -2544,6 +2972,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         };
       });
 
+      persistClearedCalibrations(clearedIds, reconciledAccounts, txData.user_id);
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -2554,6 +2983,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           tempId,
           payload: { ...txData },
         });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, txData.user_id);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
@@ -2629,6 +3059,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         current_balance: balance,
       };
     });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
 
     // Recompute budget summaries
     const updatedSummaries = prevSummaries.map((bs) => {
@@ -2673,7 +3105,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     set({
       transactions: prevTransactions.map((t) => (t.id === transactionId ? newTx : t)),
-      accounts: updatedAccounts,
+      accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       borrows: updatedBorrows,
       inlineError: null,
@@ -2681,6 +3113,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     persistFinanceCache(get());
 
     if (isGuestUser(oldTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldTx.user_id);
       return { success: true };
     }
 
@@ -2697,6 +3130,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         targetId: transactionId,
         payload: dbUpdates,
       });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldTx.user_id);
       set({ syncStatus: 'pending_sync', inlineError: null });
       return { success: true };
     }
@@ -2739,6 +3173,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         }));
         persistFinanceCache(get());
       }
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldTx.user_id);
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -2754,6 +3189,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           targetId: transactionId,
           payload: dbUpdates,
         });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, oldTx.user_id);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
@@ -2772,6 +3208,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const prevTransactions = [...get().transactions];
     const targetTx = prevTransactions.find((t) => t.id === transactionId);
     if (!targetTx) return { success: false, error: 'Transaction not found' };
+
+    const pairedSibling = findPairedCreditCardPayment(targetTx, prevTransactions, get().accounts);
+    if (pairedSibling) {
+      const bankTx = targetTx.type === 'expense' ? targetTx : pairedSibling;
+      const cardTx = targetTx.type === 'income' ? targetTx : pairedSibling;
+      return get().deleteCreditCardPaymentPair(bankTx.id, cardTx.id);
+    }
 
     const txMonth = (targetTx.date || '').slice(0, 7);
     if (txMonth && get().isMonthLocked(txMonth)) {
@@ -2819,6 +3262,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           }
           return acc;
         });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
 
     // Revert budget spent effect if expense
     const updatedSummaries = prevSummaries.map((bs) => {
@@ -2848,7 +3293,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     set({
       transactions: prevTransactions.filter((t) => t.id !== transactionId),
-      accounts: updatedAccounts,
+      accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       borrows: updatedBorrows,
       inlineError: null,
@@ -2856,6 +3301,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     persistFinanceCache(get());
 
     if (isGuestUser(targetTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, targetTx.user_id);
       return { success: true };
     }
 
@@ -2867,6 +3313,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         targetId: transactionId,
         payload: {},
       });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, targetTx.user_id);
       set({ syncStatus: 'pending_sync', inlineError: null });
       return { success: true };
     }
@@ -2881,6 +3328,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         .eq('id', transactionId);
 
       if (error) throw error;
+      persistClearedCalibrations(clearedIds, reconciledAccounts, targetTx.user_id);
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
@@ -2891,6 +3339,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           targetId: transactionId,
           payload: {},
         });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, targetTx.user_id);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
@@ -4266,6 +4715,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       payment_due_day: accData.payment_due_day,
       current_statement_billed_due: createBilledDue,
       current_statement_date: createStatementDate,
+      calibrated_balance: accData.calibrated_balance ?? null,
+      calibrated_at: accData.calibrated_at ?? null,
       bank_preset: accData.bank_preset,
       card_issuer: accData.card_issuer,
       custom_icon: accData.custom_icon,
@@ -4300,6 +4751,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         payment_due_day: accData.payment_due_day,
         current_statement_billed_due: createBilledDue ?? null,
         current_statement_date: createStatementDate ?? null,
+        calibrated_balance: accData.calibrated_balance ?? null,
+        calibrated_at: accData.calibrated_at ?? null,
         bank_preset: accData.bank_preset ?? null,
         card_issuer: accData.card_issuer ?? null,
         custom_icon: accData.custom_icon ?? null,
@@ -4377,6 +4830,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     if ('payment_due_day' in enrichedUpdates) metaUpdates.payment_due_day = enrichedUpdates.payment_due_day;
     if ('current_statement_billed_due' in enrichedUpdates) metaUpdates.current_statement_billed_due = enrichedUpdates.current_statement_billed_due;
     if ('current_statement_date' in enrichedUpdates) metaUpdates.current_statement_date = enrichedUpdates.current_statement_date;
+    if ('calibrated_balance' in enrichedUpdates) metaUpdates.calibrated_balance = enrichedUpdates.calibrated_balance;
+    if ('calibrated_at' in enrichedUpdates) metaUpdates.calibrated_at = enrichedUpdates.calibrated_at;
     if ('bank_preset' in enrichedUpdates) metaUpdates.bank_preset = enrichedUpdates.bank_preset;
     if ('card_issuer' in enrichedUpdates) metaUpdates.card_issuer = enrichedUpdates.card_issuer;
     if ('custom_icon' in enrichedUpdates) metaUpdates.custom_icon = enrichedUpdates.custom_icon;
@@ -4391,8 +4846,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     const uid = targetAcc?.user_id || get().currentUserId;
+    if (uid && (!useOfflineQueueStore.getState().isOnline || accountId.startsWith('temp_acc_'))) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: uid,
+        entity: 'account',
+        action: 'update',
+        targetId: accountId,
+        payload: { ...enrichedUpdates },
+      });
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
     try {
-      const { error } = await updateAccountSafe(supabase, accountId, updates);
+      const { error } = await updateAccountSafe(supabase, accountId, enrichedUpdates);
       if (error) throw error;
 
       if (uid && Object.keys(metaUpdates).length > 0) {
@@ -4409,7 +4876,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           entity: 'account',
           action: 'update',
           targetId: accountId,
-          payload: { ...updates },
+          payload: { ...enrichedUpdates },
         });
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
@@ -4420,6 +4887,39 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       });
       return { success: false, error: err.message };
     }
+  },
+
+  calibrateAccountBalance: async (accountId, latestRealBalance) => {
+    const targetAcc = get().accounts.find((a) => a.id === accountId);
+    if (!targetAcc) {
+      return { success: false, error: 'Account not found' };
+    }
+    const parsedReal = Number(latestRealBalance);
+    if (isNaN(parsedReal)) {
+      return { success: false, error: 'Please enter a valid balance' };
+    }
+    const normalizedReal =
+      targetAcc.type === 'credit_card' ? -Math.abs(parsedReal) : parsedReal;
+    const ledgerBal = Number(targetAcc.current_balance || 0);
+    if (toPaise(normalizedReal) === toPaise(ledgerBal)) {
+      const res = await get().updateAccountOptimistic(accountId, {
+        calibrated_balance: null,
+        calibrated_at: null,
+      });
+      return { ...res, autoCleared: true };
+    }
+    const res = await get().updateAccountOptimistic(accountId, {
+      calibrated_balance: normalizedReal,
+      calibrated_at: new Date().toISOString(),
+    });
+    return { ...res, autoCleared: false };
+  },
+
+  clearAccountCalibration: async (accountId) => {
+    return get().updateAccountOptimistic(accountId, {
+      calibrated_balance: null,
+      calibrated_at: null,
+    });
   },
 
   deleteAccountOptimistic: async (accountId) => {
@@ -4501,8 +5001,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     // 1. Optimistic updates
-    const tempBankTxId = `temp_pay_bank_${Date.now()}`;
-    const tempCardTxId = `temp_pay_card_${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    const stamp = Date.now();
+    const tempBankTxId = `temp_pay_bank_${stamp}`;
+    const tempCardTxId = `temp_pay_card_${stamp + 1}`;
+    const cleanNote = note?.trim() || null;
 
     const bankTx: Transaction = {
       id: tempBankTxId,
@@ -4511,10 +5014,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       type: 'expense',
       amount: paymentAmount,
       category: 'Credit Card Payment',
-      note: note || `Bill payment to ${card.name}`,
+      note: cleanNote || `Bill payment to ${card.name}`,
       date: txDate,
       source: 'manual',
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     };
 
     const cardTx: Transaction = {
@@ -4524,10 +5027,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       type: 'income',
       amount: paymentAmount,
       category: 'Credit Card Payment',
-      note: note || `Bill payment from ${sourceAcc.name}`,
+      note: cleanNote || `Bill payment from ${sourceAcc.name}`,
       date: txDate,
       source: 'manual',
-      created_at: new Date().toISOString(),
+      created_at: nowIso,
     };
 
     const cardMeta = inMemoryAccountMetadata[creditCardId];
@@ -4556,6 +5059,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
       return a;
     });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
 
     if (hasActiveManualSnap) {
       saveAccountMetadata(userId, creditCardId, {
@@ -4565,58 +5070,68 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     set({
-      accounts: updatedAccounts,
+      accounts: reconciledAccounts,
       transactions: [bankTx, cardTx, ...prevTransactions],
       inlineError: null,
     });
     persistFinanceCache(get());
 
     if (isGuestUser(userId)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
       return { success: true };
     }
 
     try {
-      const { data: insertedBankTx, error: bankErr } = await supabase
-        .from('transactions')
-        .insert({
-          user_id: userId,
-          account_id: fromAccountId,
-          type: 'expense',
-          amount: paymentAmount,
-          category: 'Credit Card Payment',
-          note: note || `Bill payment to ${card.name}`,
-          date: txDate,
-          source: 'manual',
-        })
-        .select()
-        .single();
+      const [bankRes, cardRes] = await Promise.all([
+        supabase
+          .from('transactions')
+          .insert({
+            user_id: userId,
+            account_id: fromAccountId,
+            type: 'expense',
+            amount: paymentAmount,
+            category: 'Credit Card Payment',
+            note: bankTx.note,
+            date: txDate,
+            source: 'manual',
+          })
+          .select()
+          .single(),
+        supabase
+          .from('transactions')
+          .insert({
+            user_id: userId,
+            account_id: creditCardId,
+            type: 'income',
+            amount: paymentAmount,
+            category: 'Credit Card Payment',
+            note: cardTx.note,
+            date: txDate,
+            source: 'manual',
+          })
+          .select()
+          .single(),
+      ]);
 
-      if (bankErr) throw bankErr;
+      if (bankRes.error) throw bankRes.error;
+      if (cardRes.error) throw cardRes.error;
 
-      const { data: insertedCardTx, error: cardErr } = await supabase
-        .from('transactions')
-        .insert({
-          user_id: userId,
-          account_id: creditCardId,
-          type: 'income',
-          amount: paymentAmount,
-          category: 'Credit Card Payment',
-          note: note || `Bill payment from ${sourceAcc.name}`,
-          date: txDate,
-          source: 'manual',
-        })
-        .select()
-        .single();
-
-      if (cardErr) throw cardErr;
+      const insertedBankTx = bankRes.data as Transaction;
+      const insertedCardTx = cardRes.data as Transaction;
 
       set((state) => ({
-        transactions: state.transactions.map((t) => {
-          if (t.id === tempBankTxId) return insertedBankTx as Transaction;
-          if (t.id === tempCardTxId) return insertedCardTx as Transaction;
-          return t;
-        }),
+        transactions: sortTransactionsNewestFirst(
+          deduplicateTransactions(
+            state.transactions.map((t) => {
+              if (t.id === tempBankTxId) return insertedBankTx;
+              if (t.id === tempCardTxId) return insertedCardTx;
+              return t;
+            })
+          )
+        ),
       }));
+      persistFinanceCache(get());
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
 
       return { success: true };
     } catch (err: any) {
@@ -4634,6 +5149,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             note,
           },
         });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
@@ -4641,6 +5157,276 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         accounts: prevAccounts,
         transactions: prevTransactions,
         inlineError: `Could not process bill payment: ${err.message || 'Network error'}. Rolled back.`,
+      });
+      return { success: false, error: err.message };
+    }
+  },
+
+  updateCreditCardPaymentPair: async ({
+    bankTxId,
+    cardTxId,
+    fromAccountId,
+    creditCardId,
+    amount,
+    date,
+    note,
+  }) => {
+    const prevTransactions = [...get().transactions];
+    const prevAccounts = [...get().accounts];
+    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
+    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
+    if (!bankTx || !cardTx) {
+      return { success: false, error: 'Linked credit card payment entries not found' };
+    }
+
+    const numAmount = Number(amount);
+    if (isNaN(numAmount) || numAmount <= 0) {
+      return { success: false, error: 'Please enter a valid payment amount' };
+    }
+
+    const oldMonths = [(bankTx.date || '').slice(0, 7), (cardTx.date || '').slice(0, 7)];
+    const newMonth = (date || '').slice(0, 7);
+    for (const m of [...oldMonths, newMonth]) {
+      if (m && get().isMonthLocked(m)) {
+        const lockStatus = getMonthLockStatus(m);
+        return {
+          success: false,
+          error: lockStatus.isFullyClosed
+            ? `Month ${m} is permanently closed. Cannot edit historical records.`
+            : `Month ${m} is locked. Unlock it first before editing.`,
+        };
+      }
+    }
+
+    const sourceAcc = prevAccounts.find((a) => a.id === fromAccountId);
+    const cardAcc = prevAccounts.find((a) => a.id === creditCardId);
+    if (!sourceAcc || !cardAcc) {
+      return { success: false, error: 'Source or Credit Card account not found' };
+    }
+
+    const cleanNote = note?.trim() || null;
+    const bankNote = cleanNote || `Bill payment to ${cardAcc.name}`;
+    const cardNote = cleanNote || `Bill payment from ${sourceAcc.name}`;
+
+    const nextBankTx: Transaction = {
+      ...bankTx,
+      account_id: fromAccountId,
+      amount: numAmount,
+      date,
+      note: bankNote,
+    };
+    const nextCardTx: Transaction = {
+      ...cardTx,
+      account_id: creditCardId,
+      amount: numAmount,
+      date,
+      note: cardNote,
+    };
+
+    const updatedAccounts = prevAccounts.map((acc) => {
+      let balance = Number(acc.current_balance || 0);
+      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
+      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      if (acc.id === fromAccountId) balance -= numAmount;
+      if (acc.id === creditCardId) balance += numAmount;
+      return { ...acc, current_balance: balance };
+    });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
+
+    set({
+      accounts: reconciledAccounts,
+      transactions: sortTransactionsNewestFirst(
+        prevTransactions.map((t) => {
+          if (t.id === bankTxId) return nextBankTx;
+          if (t.id === cardTxId) return nextCardTx;
+          return t;
+        })
+      ),
+      inlineError: null,
+    });
+    persistFinanceCache(get());
+
+    if (isGuestUser(bankTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      return { success: true };
+    }
+
+    const bankUpdates = { account_id: fromAccountId, amount: numAmount, date, note: bankNote };
+    const cardUpdates = { account_id: creditCardId, amount: numAmount, date, note: cardNote };
+
+    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
+      await Promise.all([
+        useOfflineQueueStore.getState().enqueue({
+          userId: bankTx.user_id,
+          entity: 'transaction',
+          action: 'update',
+          targetId: bankTxId,
+          payload: bankUpdates,
+        }),
+        useOfflineQueueStore.getState().enqueue({
+          userId: cardTx.user_id,
+          entity: 'transaction',
+          action: 'update',
+          targetId: cardTxId,
+          payload: cardUpdates,
+        }),
+      ]);
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
+    try {
+      const [resBank, resCard] = await Promise.all([
+        updateTransactionSafe(supabase, bankTxId, bankUpdates, { returnRow: true }),
+        updateTransactionSafe(supabase, cardTxId, cardUpdates, { returnRow: true }),
+      ]);
+      if (resBank.error) throw resBank.error;
+      if (resCard.error) throw resCard.error;
+
+      set((state) => ({
+        transactions: sortTransactionsNewestFirst(
+          state.transactions.map((t) => {
+            if (t.id === bankTxId && resBank.data) return resBank.data as Transaction;
+            if (t.id === cardTxId && resCard.data) return resCard.data as Transaction;
+            return t;
+          })
+        ),
+      }));
+      persistFinanceCache(get());
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      return { success: true };
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        await Promise.all([
+          useOfflineQueueStore.getState().enqueue({
+            userId: bankTx.user_id,
+            entity: 'transaction',
+            action: 'update',
+            targetId: bankTxId,
+            payload: bankUpdates,
+          }),
+          useOfflineQueueStore.getState().enqueue({
+            userId: cardTx.user_id,
+            entity: 'transaction',
+            action: 'update',
+            targetId: cardTxId,
+            payload: cardUpdates,
+          }),
+        ]);
+        persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
+      set({
+        accounts: prevAccounts,
+        transactions: prevTransactions,
+        inlineError: `Could not update card bill payment: ${err.message || 'Network error'}. Rolled back.`,
+      });
+      return { success: false, error: err.message };
+    }
+  },
+
+  deleteCreditCardPaymentPair: async (bankTxId: string, cardTxId: string) => {
+    const prevTransactions = [...get().transactions];
+    const prevAccounts = [...get().accounts];
+    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
+    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
+    if (!bankTx || !cardTx) {
+      return { success: false, error: 'Linked credit card payment entries not found' };
+    }
+
+    for (const tx of [bankTx, cardTx]) {
+      const m = (tx.date || '').slice(0, 7);
+      if (m && get().isMonthLocked(m)) {
+        const lockStatus = getMonthLockStatus(m);
+        return {
+          success: false,
+          error: lockStatus.isFullyClosed
+            ? `Month ${m} is permanently closed. Cannot delete historical records.`
+            : `Month ${m} is locked. Unlock it first before deleting.`,
+        };
+      }
+    }
+
+    const updatedAccounts = prevAccounts.map((acc) => {
+      let balance = Number(acc.current_balance || 0);
+      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
+      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      return { ...acc, current_balance: balance };
+    });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
+
+    set({
+      transactions: prevTransactions.filter((t) => t.id !== bankTxId && t.id !== cardTxId),
+      accounts: reconciledAccounts,
+      inlineError: null,
+    });
+    persistFinanceCache(get());
+
+    if (isGuestUser(bankTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      return { success: true };
+    }
+
+    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
+      await Promise.all([
+        useOfflineQueueStore.getState().enqueue({
+          userId: bankTx.user_id,
+          entity: 'transaction',
+          action: 'delete',
+          targetId: bankTxId,
+          payload: {},
+        }),
+        useOfflineQueueStore.getState().enqueue({
+          userId: cardTx.user_id,
+          entity: 'transaction',
+          action: 'delete',
+          targetId: cardTxId,
+          payload: {},
+        }),
+      ]);
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
+    try {
+      const { error } = await supabase
+        .from('transactions')
+        .delete()
+        .in('id', [bankTxId, cardTxId]);
+      if (error) throw error;
+      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      return { success: true };
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        await Promise.all([
+          useOfflineQueueStore.getState().enqueue({
+            userId: bankTx.user_id,
+            entity: 'transaction',
+            action: 'delete',
+            targetId: bankTxId,
+            payload: {},
+          }),
+          useOfflineQueueStore.getState().enqueue({
+            userId: cardTx.user_id,
+            entity: 'transaction',
+            action: 'delete',
+            targetId: cardTxId,
+            payload: {},
+          }),
+        ]);
+        persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
+      set({
+        accounts: prevAccounts,
+        transactions: prevTransactions,
+        inlineError: `Could not delete card bill payment: ${err.message || 'Network error'}. Rolled back.`,
       });
       return { success: false, error: err.message };
     }
@@ -4846,25 +5632,14 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
       const currentAccounts = get().accounts || [];
       const metaMap = new Map(currentAccounts.map((a) => [a.id, a]));
-      const accounts = accountsRes.data
+      const rawRefreshedAccounts = accountsRes.data
         ? deduplicateAccounts(
-            (accountsRes.data as Account[]).map((acc) => {
-              const meta = metaMap.get(acc.id);
-              if (!meta) return acc;
-              return {
-                ...acc,
-                billing_cycle_day: acc.billing_cycle_day ?? meta.billing_cycle_day ?? null,
-                payment_due_day: acc.payment_due_day ?? meta.payment_due_day ?? null,
-                current_statement_billed_due: acc.current_statement_billed_due ?? meta.current_statement_billed_due ?? null,
-          current_statement_date: acc.current_statement_date ?? meta.current_statement_date ?? null,
-                bank_preset: acc.bank_preset ?? meta.bank_preset ?? null,
-                card_issuer: acc.card_issuer ?? meta.card_issuer ?? null,
-                custom_icon: acc.custom_icon ?? meta.custom_icon ?? null,
-                custom_color: acc.custom_color ?? meta.custom_color ?? null,
-              };
-            })
+            (accountsRes.data as Account[]).map((acc) =>
+              applyAccountMeta(acc, metaMap.get(acc.id))
+            )
           )
         : currentAccounts;
+      const { accounts, clearedIds } = stripCompletedCalibrations(rawRefreshedAccounts);
 
       const rawTx = txRes.data ? deduplicateTransactions(txRes.data as Transaction[]) : get().transactions;
       const transactions = hydrateTransactions(rawTx, get().borrows, loans, loanPayments);
@@ -4876,6 +5651,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         transactions,
       });
       persistFinanceCache(get());
+      if (clearedIds.length > 0) {
+        persistClearedCalibrations(clearedIds, accounts, uid);
+      }
     } catch (err: any) {
       console.warn('[refreshLoansAndCoreData] Failed to refresh core data:', err?.message || err);
     }
@@ -5230,10 +6008,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     const monthTxs = transactions.filter((t) => (t.date || '').startsWith(month));
     const totalIncome = monthTxs
-      .filter((t) => t.type === 'income')
+      .filter((t) => t.type === 'income' && !isCreditCardPaymentTx(t))
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
     const totalExpense = monthTxs
-      .filter((t) => t.type === 'expense' && t.category !== 'Credit Card Payment')
+      .filter((t) => t.type === 'expense' && !isCreditCardPaymentTx(t))
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
     const accountsSnapshot: MonthlySnapshotAccount[] = historicalAccounts.map((a) => ({
@@ -5327,6 +6105,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     await Promise.allSettled([
       AsyncStorage.removeItem(getStorageKey(uid)),
       AsyncStorage.removeItem(getCategoriesKey(uid)),
+      AsyncStorage.removeItem(getIncomeCategoriesKey(uid)),
+      AsyncStorage.removeItem(getDeletedIncomeCategoriesKey(uid)),
       AsyncStorage.removeItem(getAccountOrderKey(uid)),
       AsyncStorage.removeItem(getAccountMetaKey(uid)),
     ]);
@@ -5348,6 +6128,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       budgets: [],
       budgetSummaries: [],
       categories: DEFAULT_STUDENT_CATEGORIES,
+      incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
       selectedMonth: getCurrentMonthString(),
       currentUserId: null,
       activeChannel: null,

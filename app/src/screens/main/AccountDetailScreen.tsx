@@ -9,6 +9,7 @@ import {
   KeyboardAvoidingView,
   Platform,
   Alert,
+  TextInput as RNTextInput,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -19,6 +20,7 @@ import {
   calculateCreditCardCycleDues,
   getHistoricalAccountBalances,
   getCurrentMonthString,
+  getAccountCalibrationStatus,
 } from '../../store/financeStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { SPACING, TYPOGRAPHY, ThemeColors } from '../../theme/tokens';
@@ -26,7 +28,7 @@ import { TactileButton } from '../../components/TactileButton';
 import { TransactionRow } from '../../components/TransactionRow';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
 import { BankLogo } from '../../components/BankLogo';
-import { EditButton, EditIcon } from '../../components/EditButton';
+import { EditIcon } from '../../components/EditButton';
 import { useKeyboard } from '../../hooks/useKeyboard';
 import { AccountType, BankPreset } from '../../types/database';
 
@@ -68,6 +70,8 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
     transactions,
     selectedMonth: storeSelectedMonth,
     updateAccountOptimistic,
+    calibrateAccountBalance,
+    clearAccountCalibration,
     deleteAccountOptimistic,
     payCreditCardBill,
   } = useFinanceStore();
@@ -142,17 +146,23 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
     return calculateCreditCardCycleDues(account, transactions, refDate);
   }, [account, transactions, isPastMonth, activeMonth]);
 
-  // Comprehensive Edit Modal state
+  // Comprehensive Edit Modal state (Metadata-only; balance is handled via Calibration)
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [editName, setEditName] = useState('');
   const [editType, setEditType] = useState<AccountType>('bank');
   const [editBankPreset, setEditBankPreset] = useState<BankPreset>('HDFC');
-  const [editBalance, setEditBalance] = useState('');
   const [editCreditLimit, setEditCreditLimit] = useState('');
   const [editBillingCycleDay, setEditBillingCycleDay] = useState('');
   const [editPaymentDueDay, setEditPaymentDueDay] = useState('');
   const [editCurrentStatementBilledDue, setEditCurrentStatementBilledDue] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  // Balance Calibration Modal state
+  const [calibrateModalVisible, setCalibrateModalVisible] = useState(false);
+  const [calibrateInput, setCalibrateInput] = useState('');
+  const [calibrateCardMode, setCalibrateCardMode] = useState<'due' | 'available'>('due');
+  const [calibrateError, setCalibrateError] = useState<string | null>(null);
+  const [isCalibrating, setIsCalibrating] = useState(false);
 
   // Pay Bill Modal State
   const [payBillModalVisible, setPayBillModalVisible] = useState(false);
@@ -203,7 +213,7 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
     if (isPastMonth) {
       Alert.alert(
         'Historical Snapshot',
-        `Account settings and balances cannot be edited for past months (${formattedMonthLabel}).`
+        `Account settings cannot be edited for past months (${formattedMonthLabel}).`
       );
       return;
     }
@@ -218,14 +228,85 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
         ? String(account.current_statement_billed_due)
         : ''
     );
-    if (account.type === 'credit_card') {
-      const outstanding = Math.abs(Math.min(0, Number(account.current_balance || 0)));
-      setEditBalance(outstanding > 0 ? String(outstanding) : '');
-    } else {
-      const bal = Number(account.current_balance || 0);
-      setEditBalance(bal !== 0 ? String(bal) : '');
-    }
     setEditModalVisible(true);
+  };
+
+  const openCalibrateModal = () => {
+    if (!account) return;
+    if (isPastMonth) {
+      Alert.alert(
+        'Historical Snapshot',
+        `Balance calibration is only available in the active running month.`
+      );
+      return;
+    }
+    setCalibrateError(null);
+    setCalibrateCardMode('due');
+    setCalibrateInput('');
+    setCalibrateModalVisible(true);
+  };
+
+  const parsedCalibrateTargetBalance = useMemo(() => {
+    if (!account) return null;
+    const trimmed = calibrateInput.trim();
+    if (!trimmed) return null;
+    const rawNum = parseFloat(trimmed);
+    if (isNaN(rawNum) || rawNum < 0) return null;
+    if (account.type === 'credit_card') {
+      const limitVal = Number(account.credit_limit || 0);
+      if (calibrateCardMode === 'available' && limitVal > 0) {
+        const computedDue = Math.max(0, limitVal - rawNum);
+        return -computedDue;
+      }
+      return -Math.abs(rawNum);
+    }
+    return rawNum;
+  }, [account, calibrateInput, calibrateCardMode]);
+
+  const calibrationModalPreview = useMemo(() => {
+    if (!account || parsedCalibrateTargetBalance === null) return null;
+    return getAccountCalibrationStatus({
+      ...account,
+      calibrated_balance: parsedCalibrateTargetBalance,
+    });
+  }, [account, parsedCalibrateTargetBalance]);
+
+  const handleApplyCalibration = async () => {
+    if (!account || isCalibrating) return;
+    if (parsedCalibrateTargetBalance === null) {
+      setCalibrateError('Please enter a valid non-negative amount');
+      return;
+    }
+    setCalibrateError(null);
+    setIsCalibrating(true);
+    try {
+      const res = await calibrateAccountBalance(account.id, parsedCalibrateTargetBalance);
+      if (!res.success) {
+        setCalibrateError(res.error || 'Could not apply calibration');
+        return;
+      }
+      setCalibrateModalVisible(false);
+    } finally {
+      setIsCalibrating(false);
+    }
+  };
+
+  const handleDismissCalibration = () => {
+    if (!account) return;
+    Alert.alert(
+      'Dismiss Calibration?',
+      'This will remove the latest balance calibration and return the displayed balance to the logged ledger total.',
+      [
+        { text: 'Keep Active', style: 'cancel' },
+        {
+          text: 'Dismiss',
+          style: 'destructive',
+          onPress: async () => {
+            await clearAccountCalibration(account.id);
+          },
+        },
+      ]
+    );
   };
 
   const handleSaveAccountEdit = async () => {
@@ -241,8 +322,6 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
           : 'Cash';
 
       const finalName = editName.trim() || fallbackName;
-      const rawVal = parseFloat(editBalance) || 0;
-      const parsedBalance = editType === 'credit_card' ? -Math.abs(rawVal) : rawVal;
       const parsedLimit = editCreditLimit ? parseFloat(editCreditLimit) || null : null;
       const parsedBillingDay =
         editType === 'credit_card' && editBillingCycleDay
@@ -257,11 +336,10 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
           ? Math.max(0, parseFloat(editCurrentStatementBilledDue) || 0)
           : null;
 
-      // Update metadata and recalibrated balance
+      // Metadata-only update (balance is managed via Balance Calibration)
       await updateAccountOptimistic(account.id, {
         name: finalName,
         type: editType,
-        current_balance: parsedBalance,
         credit_limit: parsedLimit,
         bank_preset: editType === 'bank' ? editBankPreset : null,
         billing_cycle_day: parsedBillingDay,
@@ -318,14 +396,34 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
   }
 
   const isCreditCard = account.type === 'credit_card';
+  const calibration = !isPastMonth ? getAccountCalibrationStatus(account) : null;
+  const effectiveBalance = calibration
+    ? calibration.effectiveBalance
+    : Number(account.current_balance || 0);
+  const ledgerBalance = Number(account.current_balance || 0);
 
   // Credit card specific numbers
   const limit = Number(account.credit_limit || 0);
-  const spent = Math.abs(Math.min(0, Number(account.current_balance || 0)));
+  const spent = Math.abs(Math.min(0, effectiveBalance));
   const availableCredit = Math.max(0, limit - spent);
   const isOverspent = spent > limit;
   const usedRatio = limit > 0 ? Math.min(spent / limit, 1) : 0;
   const barColor = isOverspent ? colors.alert : usedRatio > 0.8 ? colors.warning : accent.hex;
+
+  const calibratedTimeLabel = (() => {
+    if (!account.calibrated_at) return '';
+    try {
+      const d = new Date(account.calibrated_at);
+      if (isNaN(d.getTime())) return '';
+      return (
+        d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) +
+        ' • ' +
+        d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      );
+    } catch {
+      return '';
+    }
+  })();
 
   const typeLabel =
     account.type === 'bank'
@@ -349,16 +447,7 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
           <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>ACCOUNT DETAILS</Text>
-        <View style={styles.headerRightActions}>
-          {!isPastMonth && (
-            <EditButton
-              size={32}
-              iconSize={15}
-              onPress={openEditModal}
-              accessibilityLabel="Edit money source"
-            />
-          )}
-        </View>
+        <View style={{ width: 36 }} />
       </View>
 
       {isPastMonth && (
@@ -446,6 +535,15 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
                 </View>
               </View>
 
+              {calibration?.hasUnloggedGap && (
+                <Text style={styles.calibratedLedgerHint}>
+                  Calibrated latest • Ledger due: ₹
+                  {Math.abs(Math.min(0, ledgerBalance)).toLocaleString('en-IN', {
+                    maximumFractionDigits: 2,
+                  })}
+                </Text>
+              )}
+
               {cycleDues && (
                 cycleDues.isSplitActive ? (
                   <View style={styles.cycleSplitContainer}>
@@ -504,25 +602,36 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
             </View>
           ) : (
             <View style={styles.standardBalanceBox}>
-              <Text style={styles.balanceLabel}>CURRENT BALANCE</Text>
+              <Text style={styles.balanceLabel}>
+                {calibration?.hasUnloggedGap ? 'LATEST CALIBRATED BALANCE' : 'CURRENT BALANCE'}
+              </Text>
               <Text
                 style={[
                   styles.heroBalanceText,
                   TYPOGRAPHY.tabularText,
                   {
                     color:
-                      Number(account.current_balance) >= 0
+                      effectiveBalance >= 0
                         ? colors.textPrimary
                         : colors.alert,
                   },
                 ]}
               >
                 ₹
-                {Number(account.current_balance).toLocaleString('en-IN', {
+                {effectiveBalance.toLocaleString('en-IN', {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
                 })}
               </Text>
+              {calibration?.hasUnloggedGap && (
+                <Text style={styles.calibratedLedgerHint}>
+                  Tracked ledger balance: ₹
+                  {ledgerBalance.toLocaleString('en-IN', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </Text>
+              )}
             </View>
           )}
 
@@ -568,54 +677,184 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
         </View>
 
         {/* Quick Actions Row */}
-        <View style={styles.quickActionsContainer}>
-          {isCreditCard && spent > 0 ? (
+        {!isPastMonth && (
+          <View style={styles.quickActionsContainer}>
+            {isCreditCard && spent > 0 ? (
+              <TouchableOpacity
+                style={[
+                  styles.quickActionButton,
+                  { borderColor: accent.hex, backgroundColor: accent.hex + '15' },
+                ]}
+                onPress={handleOpenPayBill}
+                activeOpacity={0.7}
+              >
+                <Ionicons name="wallet-outline" size={18} color={accent.hex} />
+                <Text style={[styles.quickActionText, { color: accent.hex, fontWeight: '700' }]}>
+                  Pay Card Bill
+                </Text>
+              </TouchableOpacity>
+            ) : null}
+
             <TouchableOpacity
-              style={[
-                styles.quickActionButton,
-                { borderColor: accent.hex, backgroundColor: accent.hex + '15' },
-              ]}
-              onPress={handleOpenPayBill}
+              style={[styles.quickActionButton, { borderColor: accent.hex }]}
+              onPress={() =>
+                navigation.navigate('AddTransaction', { accountId: account.id })
+              }
               activeOpacity={0.7}
             >
-              <Ionicons name="wallet-outline" size={18} color={accent.hex} />
+              <Ionicons name="add" size={18} color={accent.hex} />
               <Text style={[styles.quickActionText, { color: accent.hex, fontWeight: '700' }]}>
-                Pay Card Bill
+                {isCreditCard ? 'Log Expense' : 'Add Transaction'}
               </Text>
             </TouchableOpacity>
-          ) : null}
+          </View>
+        )}
 
-          <TouchableOpacity
-            style={[styles.quickActionButton, !isCreditCard && { borderColor: accent.hex }]}
-            onPress={() =>
-              navigation.navigate('AddTransaction', { accountId: account.id })
-            }
-            activeOpacity={0.7}
-          >
-            <Ionicons
-              name="add"
-              size={18}
-              color={!isCreditCard ? accent.hex : colors.textSecondary}
-            />
-            <Text
-              style={[
-                styles.quickActionText,
-                !isCreditCard && { color: accent.hex },
-              ]}
+        {/* Dedicated Balance Calibration Section & Relocated Edit Account Info */}
+        {!isPastMonth && calibration && (
+          <View style={styles.calibrationSectionContainer}>
+            {calibration.hasUnloggedGap ? (
+              <View
+                style={[
+                  styles.calibrationActiveCard,
+                  {
+                    backgroundColor: colors.alertMuted,
+                    borderColor: colors.alert,
+                  },
+                ]}
+              >
+                <View style={styles.calibrationHeaderRow}>
+                  <View style={styles.calibrationTitleRow}>
+                    <Ionicons name="alert-circle" size={18} color={colors.alert} />
+                    <Text style={[styles.calibrationEyebrow, { color: colors.alert }]}>
+                      CALIBRATION • UNLOGGED GAP
+                    </Text>
+                  </View>
+                  {calibratedTimeLabel ? (
+                    <Text style={styles.calibrationTimestamp}>{calibratedTimeLabel}</Text>
+                  ) : null}
+                </View>
+
+                <View style={styles.calibrationGapRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.calibrationGapAmount, TYPOGRAPHY.tabularText, { color: colors.alert }]}>
+                      Need to log ₹
+                      {calibration.unloggedAmount.toLocaleString('en-IN', {
+                        maximumFractionDigits: 2,
+                      })}
+                    </Text>
+                    <Text style={styles.calibrationMetaText}>
+                      Latest:{' '}
+                      {isCreditCard
+                        ? `₹${Math.abs(Math.min(0, calibration.effectiveBalance)).toLocaleString('en-IN')} due`
+                        : `₹${calibration.effectiveBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}{' '}
+                      • Ledger:{' '}
+                      {isCreditCard
+                        ? `₹${Math.abs(Math.min(0, calibration.ledgerBalance)).toLocaleString('en-IN')} due`
+                        : `₹${calibration.ledgerBalance.toLocaleString('en-IN', { maximumFractionDigits: 2 })}`}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.calibrationTypeBadge,
+                      { backgroundColor: colors.surface, borderColor: colors.alert + '66' },
+                    ]}
+                  >
+                    <Text style={[styles.calibrationTypeBadgeText, { color: colors.alert }]}>
+                      {calibration.neededLabel}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* Clicking red card CTA opens AddTransaction with ONLY accountId pre-selected */}
+                <TouchableOpacity
+                  onPress={() =>
+                    navigation.navigate('AddTransaction', { accountId: account.id })
+                  }
+                  activeOpacity={0.8}
+                  style={[styles.calibrationLogBtn, { backgroundColor: colors.alert }]}
+                >
+                  <Ionicons name="add-circle-outline" size={17} color="#FFFFFF" />
+                  <Text style={styles.calibrationLogBtnText}>
+                    Log {calibration.neededLabel} (₹
+                    {calibration.unloggedAmount.toLocaleString('en-IN', {
+                      maximumFractionDigits: 2,
+                    })}{' '}
+                    left)
+                  </Text>
+                </TouchableOpacity>
+
+                <View style={styles.calibrationSecondaryActionsRow}>
+                  <TouchableOpacity
+                    onPress={openCalibrateModal}
+                    style={[styles.calibrationSecondaryBtn, { borderColor: colors.alert + '50' }]}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="sync-outline" size={14} color={colors.alert} />
+                    <Text style={[styles.calibrationSecondaryText, { color: colors.alert }]}>
+                      Update Latest
+                    </Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    onPress={handleDismissCalibration}
+                    style={[styles.calibrationSecondaryBtn, { borderColor: colors.border }]}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons name="close-circle-outline" size={14} color={colors.textSecondary} />
+                    <Text style={[styles.calibrationSecondaryText, { color: colors.textSecondary }]}>
+                      Dismiss
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : (
+              <View style={styles.calibrationIdleCard}>
+                <View style={styles.calibrationIdleLeft}>
+                  <View style={[styles.calibrationIconBadge, { backgroundColor: accent.hex + '15' }]}>
+                    <Ionicons name="analytics-outline" size={18} color={accent.hex} />
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.calibrationIdleTitle}>Balance Calibration</Text>
+                    <Text style={styles.calibrationIdleSub}>
+                      Matches logged ledger • Update with latest bank/app info
+                    </Text>
+                  </View>
+                </View>
+                <TouchableOpacity
+                  onPress={openCalibrateModal}
+                  style={[
+                    styles.calibrateTriggerBtn,
+                    { borderColor: accent.hex, backgroundColor: accent.hex + '15' },
+                  ]}
+                  activeOpacity={0.7}
+                >
+                  <Text style={[styles.calibrateTriggerBtnText, { color: accent.hex }]}>
+                    Calibrate
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {/* Edit Account Info relocated directly underneath Calibration */}
+            <TouchableOpacity
+              style={styles.underCalibrationEditBtn}
+              onPress={openEditModal}
+              activeOpacity={0.7}
             >
-              {isCreditCard ? 'Expense' : 'Add Transaction'}
-            </Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.quickActionButton}
-            onPress={openEditModal}
-            activeOpacity={0.7}
-          >
-            <EditIcon size={16} color={colors.textSecondary} />
-            <Text style={styles.quickActionText}>Edit Details</Text>
-          </TouchableOpacity>
-        </View>
+              <View style={styles.underCalibrationEditLeft}>
+                <EditIcon size={16} color={colors.textSecondary} />
+                <View>
+                  <Text style={styles.underCalibrationEditTitle}>Edit Account Info</Text>
+                  <Text style={styles.underCalibrationEditSub}>
+                    Name, type, preset, limits & cycle dates
+                  </Text>
+                </View>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+            </TouchableOpacity>
+          </View>
+        )}
 
         {/* 3. Section Header & Filter Chips */}
         <View style={styles.sectionHeaderContainer}>
@@ -708,6 +947,314 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
           </Text>
         </View>
       </ScrollView>
+
+      {/* Balance Calibration Modal (Separate from Edit Account Info) */}
+      <Modal
+        visible={calibrateModalVisible}
+        transparent
+        animationType="slide"
+        statusBarTranslucent
+        onRequestClose={() => { if (!isCalibrating) setCalibrateModalVisible(false); }}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={[
+            styles.modalOverlay,
+            { paddingBottom: isKeyboardVisible ? Math.min(keyboardHeight * 0.75, 200) : 0 },
+          ]}
+        >
+          <View style={styles.modalContainer}>
+            <View style={styles.modalHeaderRow}>
+              <View>
+                <Text style={styles.modalTitle}>Calibrate Balance</Text>
+                <Text style={styles.modalSubtitleText}>
+                  {displayTitle} • Tracked in app:{' '}
+                  {isCreditCard
+                    ? `₹${Math.abs(Math.min(0, ledgerBalance)).toLocaleString('en-IN', {
+                        maximumFractionDigits: 2,
+                      })} due`
+                    : `${ledgerBalance < 0 ? '-' : ''}₹${Math.abs(ledgerBalance).toLocaleString(
+                        'en-IN',
+                        { minimumFractionDigits: 2 }
+                      )}`}
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => { if (!isCalibrating) setCalibrateModalVisible(false); }}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Ionicons name="close" size={20} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <KeyboardAwareScrollView showsVerticalScrollIndicator={false} style={{ maxHeight: 460 }} extraScrollHeight={40}>
+              {isCreditCard && limit > 0 && (
+                <>
+                  <Text style={styles.inputLabel}>CALIBRATE USING</Text>
+                  <View style={styles.typeToggleRow}>
+                    <TouchableOpacity
+                      onPress={() => {
+                        if (calibrateCardMode !== 'due') {
+                          const cur = parseFloat(calibrateInput);
+                          if (!isNaN(cur) && cur >= 0) {
+                            setCalibrateInput(String(Math.max(0, limit - cur)));
+                          }
+                          setCalibrateCardMode('due');
+                        }
+                      }}
+                      style={[
+                        styles.typeToggleBtn,
+                        calibrateCardMode === 'due' && {
+                          borderColor: accent.hex,
+                          backgroundColor: colors.surfaceLight,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.typeToggleBtnText,
+                          calibrateCardMode === 'due' && { color: accent.hex, fontWeight: '700' },
+                        ]}
+                      >
+                        Outstanding Due
+                      </Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      onPress={() => {
+                        if (calibrateCardMode !== 'available') {
+                          const cur = parseFloat(calibrateInput);
+                          if (!isNaN(cur) && cur >= 0) {
+                            setCalibrateInput(String(Math.max(0, limit - cur)));
+                          }
+                          setCalibrateCardMode('available');
+                        }
+                      }}
+                      style={[
+                        styles.typeToggleBtn,
+                        calibrateCardMode === 'available' && {
+                          borderColor: accent.hex,
+                          backgroundColor: colors.surfaceLight,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.typeToggleBtnText,
+                          calibrateCardMode === 'available' && { color: accent.hex, fontWeight: '700' },
+                        ]}
+                      >
+                        Available Left
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+
+              <Text style={styles.inputLabel}>
+                {isCreditCard
+                  ? calibrateCardMode === 'available'
+                    ? 'WHAT IS YOUR CURRENT AVAILABLE CREDIT LEFT?'
+                    : 'WHAT IS YOUR CURRENT OUTSTANDING DUE RIGHT NOW?'
+                  : 'WHAT IS YOUR CURRENT BALANCE RIGHT NOW?'}
+              </Text>
+
+              <View style={styles.calibrateAmountBox}>
+                <Text style={styles.calibrateCurrencyPrefix}>₹</Text>
+                <RNTextInput
+                  value={calibrateInput}
+                  onChangeText={(txt) => {
+                    setCalibrateError(null);
+                    const cleaned = txt.replace(/[^0-9.]/g, '');
+                    const firstDot = cleaned.indexOf('.');
+                    const normalized =
+                      firstDot === -1
+                        ? cleaned
+                        : cleaned.slice(0, firstDot + 1) +
+                          cleaned.slice(firstDot + 1).replace(/\./g, '');
+                    setCalibrateInput(normalized);
+                  }}
+                  placeholder="Enter current amount"
+                  placeholderTextColor={colors.textMuted}
+                  keyboardType="decimal-pad"
+                  style={[styles.calibrateAmountInput, TYPOGRAPHY.tabularText]}
+                />
+                {calibrateInput.length > 0 && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      setCalibrateError(null);
+                      setCalibrateInput('');
+                    }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Ionicons name="close-circle" size={18} color={colors.textMuted} />
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              {calibrateError ? (
+                <Text style={[styles.calibrateErrorText, { color: colors.alert }]}>
+                  {calibrateError}
+                </Text>
+              ) : null}
+
+              {!calibrationModalPreview ? (
+                <View
+                  style={[
+                    styles.calibratePreviewBox,
+                    {
+                      backgroundColor: colors.surfaceLight,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.calibrateStepRow}>
+                    <Ionicons name="calculator-outline" size={15} color={colors.textSecondary} />
+                    <Text style={[styles.calibratePreviewTitle, { color: colors.textPrimary }]}>
+                      Waiting for Current Balance
+                    </Text>
+                  </View>
+                  <Text style={styles.calibratePreviewSub}>
+                    {isCreditCard
+                      ? `Enter your current ${
+                          calibrateCardMode === 'available' ? 'available credit' : 'outstanding due'
+                        } above — the app will calculate if you need to log a Card Expense or Payment.`
+                      : 'Enter your current actual balance above — the app will calculate whether you need to log an Expense or Income.'}
+                  </Text>
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.calibratePreviewBox,
+                    {
+                      backgroundColor: calibrationModalPreview.hasUnloggedGap
+                        ? colors.alertMuted
+                        : colors.successMuted,
+                      borderColor: calibrationModalPreview.hasUnloggedGap
+                        ? colors.alert + '66'
+                        : colors.success + '66',
+                    },
+                  ]}
+                >
+                  {calibrationModalPreview.hasUnloggedGap ? (
+                    (() => {
+                      const gapFmt = calibrationModalPreview.unloggedAmount.toLocaleString('en-IN', {
+                        maximumFractionDigits: 2,
+                      });
+                      const isOutflow = calibrationModalPreview.neededDirection === 'outflow';
+                      const trackedFmt = isCreditCard
+                        ? `₹${Math.abs(Math.min(0, calibrationModalPreview.ledgerBalance)).toLocaleString(
+                            'en-IN',
+                            { maximumFractionDigits: 2 }
+                          )} due`
+                        : `${calibrationModalPreview.ledgerBalance < 0 ? '-' : ''}₹${Math.abs(
+                            calibrationModalPreview.ledgerBalance
+                          ).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+                      const currentFmt = isCreditCard
+                        ? `₹${Math.abs(
+                            Math.min(0, calibrationModalPreview.effectiveBalance)
+                          ).toLocaleString('en-IN', { maximumFractionDigits: 2 })} due`
+                        : `₹${Math.abs(calibrationModalPreview.effectiveBalance).toLocaleString(
+                            'en-IN',
+                            { maximumFractionDigits: 2 }
+                          )}`;
+                      const diffDirectionWord = isCreditCard
+                        ? isOutflow
+                          ? 'more due'
+                          : 'less due'
+                        : isOutflow
+                        ? 'less'
+                        : 'more';
+                      const actionVerb = isCreditCard
+                        ? isOutflow
+                          ? 'Card Expense'
+                          : 'Payment / Refund'
+                        : isOutflow
+                        ? 'Expense'
+                        : 'Income';
+
+                      return (
+                        <>
+                          <Text style={styles.calibrateCalculationLine}>
+                            Tracked {trackedFmt} → Current {currentFmt} = ₹{gapFmt}{' '}
+                            {diffDirectionWord}
+                          </Text>
+                          <View style={styles.calibrateActionRow}>
+                            <Ionicons
+                              name={isOutflow ? 'arrow-up-circle' : 'arrow-down-circle'}
+                              size={16}
+                              color={colors.alert}
+                            />
+                            <Text style={[styles.calibratePreviewTitle, { color: colors.alert, flex: 1 }]}>
+                              What to do: Log ₹{gapFmt} as {actionVerb}
+                            </Text>
+                          </View>
+                          <Text style={styles.calibratePreviewSub}>
+                            Your displayed balance updates immediately, and stays marked in red until you log transactions totaling ₹{gapFmt}.
+                          </Text>
+                        </>
+                      );
+                    })()
+                  ) : (
+                    <>
+                      <View style={styles.calibrateStepRow}>
+                        <Ionicons name="checkmark-circle" size={16} color={colors.success} />
+                        <Text style={[styles.calibratePreviewTitle, { color: colors.success }]}>
+                          Matches Tracked Ledger (₹0 gap)
+                        </Text>
+                      </View>
+                      <Text style={styles.calibratePreviewSub}>
+                        Your logged transactions already match this balance — nothing extra to log.
+                      </Text>
+                    </>
+                  )}
+                </View>
+              )}
+
+              <View style={[styles.modalActionsCol, { marginTop: SPACING.md }]}>
+                <TactileButton
+                  onPress={handleApplyCalibration}
+                  disabled={isCalibrating || parsedCalibrateTargetBalance === null}
+                  style={[
+                    styles.modalApplyBtn,
+                    { backgroundColor: accent.hex },
+                    parsedCalibrateTargetBalance === null && { opacity: 0.45 },
+                  ]}
+                >
+                  <Text style={styles.modalApplyBtnText}>
+                    {isCalibrating ? 'Applying...' : 'Apply Calibration'}
+                  </Text>
+                </TactileButton>
+
+                {calibration?.hasUnloggedGap && (
+                  <TouchableOpacity
+                    onPress={async () => {
+                      setIsCalibrating(true);
+                      await clearAccountCalibration(account.id);
+                      setIsCalibrating(false);
+                      setCalibrateModalVisible(false);
+                    }}
+                    disabled={isCalibrating}
+                    style={styles.modalSecondaryBtn}
+                  >
+                    <Text style={[styles.modalSecondaryBtnText, { color: colors.alert }]}>
+                      Reset / Clear Calibration
+                    </Text>
+                  </TouchableOpacity>
+                )}
+
+                <TouchableOpacity
+                  onPress={() => setCalibrateModalVisible(false)}
+                  disabled={isCalibrating}
+                  style={styles.modalSecondaryBtn}
+                >
+                  <Text style={styles.modalSecondaryBtnText}>Cancel</Text>
+                </TouchableOpacity>
+              </View>
+            </KeyboardAwareScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
 
       {/* Edit Account Metadata Modal (No Balance) */}
       <Modal
@@ -884,22 +1431,12 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
                 </>
               )}
 
-              <Text style={styles.inputLabel}>
-                {editType === 'credit_card' ? 'CURRENT OUTSTANDING DUE (₹)' : 'CURRENT BALANCE (₹)'}
-              </Text>
-              <TextInput
-                value={editBalance}
-                onChangeText={setEditBalance}
-                placeholder="0.00"
-                placeholderTextColor={colors.textMuted}
-                keyboardType="decimal-pad"
-                mode="outlined"
-                textColor={colors.textPrimary}
-                outlineColor={colors.border}
-                activeOutlineColor={accent.hex}
-                theme={{ colors: { background: colors.surfaceLight } }}
-                style={styles.modalInput}
-              />
+              <View style={styles.editCalibrationNoteBox}>
+                <Ionicons name="analytics-outline" size={15} color={accent.hex} />
+                <Text style={styles.editCalibrationNoteText}>
+                  Balances are kept in sync using Balance Calibration on the account page so unlogged transactions stay tracked.
+                </Text>
+              </View>
 
               <View style={styles.modalActionsCol}>
                 <TactileButton
@@ -1804,6 +2341,250 @@ function getStyles(colors: ThemeColors) {
       color: colors.alert,
       fontSize: 13,
       fontWeight: '700',
+    },
+    calibratedLedgerHint: {
+      color: colors.textMuted,
+      fontSize: 11,
+      fontWeight: '600',
+      marginTop: 4,
+    },
+    calibrationSectionContainer: {
+      gap: SPACING.sm,
+    },
+    calibrationActiveCard: {
+      borderWidth: 1,
+      borderRadius: 14,
+      padding: SPACING.md,
+      gap: SPACING.sm,
+    },
+    calibrationHeaderRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 8,
+    },
+    calibrationTitleRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    calibrationEyebrow: {
+      fontSize: 11,
+      fontWeight: '800',
+      letterSpacing: 0.7,
+    },
+    calibrationTimestamp: {
+      fontSize: 10,
+      color: colors.textMuted,
+      fontWeight: '600',
+    },
+    calibrationGapRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+    },
+    calibrationGapAmount: {
+      fontSize: 20,
+      fontWeight: '800',
+    },
+    calibrationMetaText: {
+      color: colors.textSecondary,
+      fontSize: 12,
+      fontWeight: '500',
+      marginTop: 2,
+    },
+    calibrationTypeBadge: {
+      borderWidth: 1,
+      borderRadius: 8,
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+    },
+    calibrationTypeBadgeText: {
+      fontSize: 11,
+      fontWeight: '700',
+    },
+    calibrationLogBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      borderRadius: 10,
+      paddingVertical: 11,
+      paddingHorizontal: SPACING.md,
+      marginTop: 2,
+    },
+    calibrationLogBtnText: {
+      color: '#FFFFFF',
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    calibrationSecondaryActionsRow: {
+      flexDirection: 'row',
+      gap: 8,
+      marginTop: 2,
+    },
+    calibrationSecondaryBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      paddingVertical: 8,
+      borderRadius: 8,
+      borderWidth: 1,
+      backgroundColor: colors.surface,
+    },
+    calibrationSecondaryText: {
+      fontSize: 12,
+      fontWeight: '600',
+    },
+    calibrationIdleCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: SPACING.md,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      padding: SPACING.md,
+    },
+    calibrationIdleLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: SPACING.sm,
+      flex: 1,
+    },
+    calibrationIconBadge: {
+      width: 34,
+      height: 34,
+      borderRadius: 10,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    calibrationIdleTitle: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    calibrationIdleSub: {
+      color: colors.textMuted,
+      fontSize: 11,
+      marginTop: 1,
+    },
+    calibrateTriggerBtn: {
+      borderWidth: 1,
+      borderRadius: 8,
+      paddingHorizontal: 12,
+      paddingVertical: 7,
+    },
+    calibrateTriggerBtnText: {
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    underCalibrationEditBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      paddingHorizontal: SPACING.md,
+      paddingVertical: 11,
+    },
+    underCalibrationEditLeft: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+    },
+    underCalibrationEditTitle: {
+      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    underCalibrationEditSub: {
+      color: colors.textMuted,
+      fontSize: 11,
+      marginTop: 1,
+    },
+    editCalibrationNoteBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      backgroundColor: colors.surfaceLight,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      padding: SPACING.sm,
+      marginBottom: SPACING.md,
+    },
+    editCalibrationNoteText: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      lineHeight: 16,
+      flex: 1,
+    },
+    calibrateAmountBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      backgroundColor: colors.surfaceLight,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      paddingHorizontal: 14,
+      height: 52,
+      marginBottom: SPACING.sm,
+      gap: 8,
+    },
+    calibrateCurrencyPrefix: {
+      color: colors.textSecondary,
+      fontSize: 20,
+      fontWeight: '700',
+    },
+    calibrateAmountInput: {
+      flex: 1,
+      color: colors.textPrimary,
+      fontSize: 20,
+      fontWeight: '700',
+      paddingVertical: 0,
+    },
+    calibrateErrorText: {
+      fontSize: 12,
+      fontWeight: '600',
+      marginBottom: SPACING.sm,
+    },
+    calibratePreviewBox: {
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: SPACING.md,
+      marginTop: SPACING.xs,
+      gap: 6,
+    },
+    calibrateStepRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    calibrateActionRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 6,
+    },
+    calibrateCalculationLine: {
+      color: colors.textPrimary,
+      fontSize: 12,
+      fontWeight: '700',
+    },
+    calibratePreviewTitle: {
+      fontSize: 13,
+      fontWeight: '800',
+    },
+    calibratePreviewSub: {
+      color: colors.textSecondary,
+      fontSize: 11,
+      lineHeight: 16,
     },
   });
 }

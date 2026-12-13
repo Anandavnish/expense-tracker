@@ -12,9 +12,14 @@ import { EditButton } from './EditButton';
 import { useFinanceStore } from '../store/financeStore';
 import { status as getLoanStatus } from '../utils/loans';
 import { formatTransactionDisplayTime } from '../utils/transactionSort';
+import {
+  isCreditCardPaymentTx,
+  getCreditCardPaymentDisplayInfo,
+} from '../utils/financeMath';
 
 export interface TransactionRowProps {
   transaction: Transaction;
+  pairedTransaction?: Transaction;
   accountName?: string;
   showDate?: boolean;
   showActions?: boolean;
@@ -34,6 +39,7 @@ const typeLabels: Record<TransactionType, string> = {
 
 const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   transaction,
+  pairedTransaction,
   accountName,
   showDate = true,
   showActions = false,
@@ -44,9 +50,11 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   const navigation = useNavigation<any>();
   const { colors, accent } = useAppTheme();
 
-  const account = useFinanceStore(
-    React.useCallback((s) => s.accounts.find((a) => a.id === transaction.account_id), [transaction.account_id])
-  );
+  const accounts = useFinanceStore((s) => s.accounts);
+  const account = accounts.find((a) => a.id === transaction.account_id);
+  const pairedAccount = pairedTransaction?.account_id
+    ? accounts.find((a) => a.id === pairedTransaction.account_id)
+    : undefined;
   const linkedLoan = useFinanceStore(
     React.useCallback((s) => (s.loans || []).find((l) => l.linked_transaction_id === transaction.id), [transaction.id])
   );
@@ -67,7 +75,15 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   const isExpense = transaction.type === 'expense' || transaction.type === 'loan_repayment_sent';
   const isBorrowTaken = transaction.type === 'borrow_taken';
   const isBorrowGiven = transaction.type === 'borrow_given';
-  const isCreditCardPayment = transaction.category === 'Credit Card Payment';
+  const isCreditCardPayment = isCreditCardPaymentTx(transaction);
+  const isCollapsedPair = Boolean(isCreditCardPayment && pairedTransaction);
+  const pairInfo = React.useMemo(
+    () =>
+      isCollapsedPair
+        ? getCreditCardPaymentDisplayInfo(transaction, pairedTransaction, accounts)
+        : null,
+    [isCollapsedPair, transaction, pairedTransaction, accounts]
+  );
 
   let amountPrefix = '−';
   let amountColor = colors.textPrimary;
@@ -97,8 +113,14 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
     maximumFractionDigits: 2,
   });
 
-  const hasCustomNote = Boolean(transaction.note?.trim());
-  const displayTitle = hasCustomNote ? transaction.note!.trim() : transaction.category;
+  const hasCustomNote = isCollapsedPair
+    ? Boolean(pairInfo?.customNote)
+    : Boolean(transaction.note?.trim());
+  const displayTitle = isCollapsedPair
+    ? pairInfo!.title
+    : hasCustomNote
+    ? transaction.note!.trim()
+    : transaction.category;
   const displayTime = React.useMemo(() => formatTransactionDisplayTime(transaction), [transaction]);
 
   const handleCardPress = () => {
@@ -204,7 +226,27 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
                   {transaction.friend_name || 'Friend'}{isBorrowSettled ? ' · Settled' : ' · Due'}
                 </Text>
               </View>
-            ) : accountName ? (
+              ) : isCollapsedPair && pairInfo?.fromAccount && pairInfo?.toAccount ? (
+                <View
+                  style={[
+                    styles.accountBadge,
+                    { backgroundColor: colors.surfaceLight, borderColor: colors.border, maxWidth: 190 },
+                  ]}
+                >
+                  <BankLogo
+                    account={pairInfo.fromAccount}
+                    name={pairInfo.fromAccount.name}
+                    size={12}
+                    style={{ marginRight: 3 }}
+                  />
+                  <Text
+                    style={[styles.accountBadgeText, { color: colors.textSecondary }]}
+                    numberOfLines={1}
+                  >
+                    {pairInfo.fromAccount.name} → {pairInfo.toAccount.name}
+                  </Text>
+                </View>
+              ) : accountName ? (
               <View
                 style={[
                   styles.accountBadge,
@@ -212,7 +254,7 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
                 ]}
               >
                 <BankLogo
-                  account={account}
+                  account={account || pairedAccount}
                   name={accountName}
                   size={12}
                   style={{ marginRight: 4 }}

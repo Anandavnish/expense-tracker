@@ -584,6 +584,15 @@ export const getCategoryToken = (categoryName: string): CategoryToken => {
   if (lower.includes('grocer')) {
     return CATEGORY_TOKENS.groceries;
   }
+  if (lower.includes('pocket money') || lower.includes('allowance')) {
+    return {
+      key: 'pocket_money',
+      label: 'Pocket Money',
+      color: '#10B981',
+      bg: '#10B98120',
+      text: '#10B981',
+    };
+  }
 
   // If no predefined keyword match, generate a deterministic, vibrant category token
   if (categoryName && categoryName.trim().length > 0 && lower !== 'uncategorized' && lower !== 'other') {

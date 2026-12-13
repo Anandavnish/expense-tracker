@@ -9,8 +9,14 @@ import { MonthUnlockModal } from '../components/MonthUnlockModal';
 import { useLayoutContext } from '../components/layoutContext';
 import { getCategoryIconSpec } from '../utils/categoryIcons';
 import { getAccountDisplay } from '@shared/constants/bankPresets';
-import { formatMonthLabel } from '@shared/utils/financeMath';
-import type { Transaction, TransactionType } from '@shared/types/database';
+import {
+  formatMonthLabel,
+  collapseCreditCardPaymentPairs,
+  getCreditCardPaymentDisplayInfo,
+  isCreditCardPaymentTx,
+  type CollapsedTransactionEntry,
+} from '@shared/utils/financeMath';
+import type { TransactionType } from '@shared/types/database';
 
 export const TransactionsPage: React.FC = () => {
   const { onOpenAddTransaction } = useLayoutContext();
@@ -18,10 +24,13 @@ export const TransactionsPage: React.FC = () => {
     transactions,
     accounts,
     categories,
+    incomeCategories,
     selectedMonth,
     setSelectedMonth,
     updateTransactionOptimistic,
     deleteTransactionOptimistic,
+    updateCreditCardPaymentPair,
+    deleteCreditCardPaymentPair,
     isMonthLocked,
     setInlineError,
   } = useFinanceStore();
@@ -32,75 +41,136 @@ export const TransactionsPage: React.FC = () => {
   const [accountFilter, setAccountFilter] = useState<string>('all');
   const [monthOnly, setMonthOnly] = useState(false);
 
-  const [editingTx, setEditingTx] = useState<Transaction | null>(null);
+  const [editingEntry, setEditingEntry] = useState<CollapsedTransactionEntry | null>(null);
   const [editAmount, setEditAmount] = useState('');
   const [editCategory, setEditCategory] = useState('');
   const [editNote, setEditNote] = useState('');
   const [editDate, setEditDate] = useState('');
   const [editType, setEditType] = useState<TransactionType>('expense');
+  const [editFromAccId, setEditFromAccId] = useState('');
+  const [editToCardId, setEditToCardId] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [unlockMonthTarget, setUnlockMonthTarget] = useState<string | null>(null);
 
   const accountById = useMemo(() => new Map(accounts.map((a) => [a.id, a])), [accounts]);
   const monthLabel = useMemo(() => formatMonthLabel(selectedMonth, 'long'), [selectedMonth]);
 
-  const filtered = useMemo(() => {
+  const allFilterCategories = useMemo(() => {
+    const set = new Set<string>([...categories, ...incomeCategories]);
+    transactions.forEach((t) => {
+      if (t.category) set.add(t.category);
+    });
+    return Array.from(set);
+  }, [categories, incomeCategories, transactions]);
+
+  const filtered = useMemo<CollapsedTransactionEntry[]>(() => {
     const q = search.trim().toLowerCase();
-    return transactions.filter((t) => {
+    const baseEntries: CollapsedTransactionEntry[] =
+      accountFilter === 'all'
+        ? collapseCreditCardPaymentPairs(transactions, accounts)
+        : transactions.map((transaction) => ({ transaction }));
+
+    return baseEntries.filter((entry) => {
+      const t = entry.transaction;
+      const paired = entry.pairedTransaction;
       if (monthOnly && !(t.date || '').startsWith(selectedMonth)) return false;
-      if (typeFilter !== 'all' && t.type !== typeFilter) return false;
+      if (typeFilter !== 'all') {
+        if ((typeFilter === 'income' || typeFilter === 'expense') && isCreditCardPaymentTx(t)) {
+          return false;
+        }
+        if (t.type !== typeFilter) return false;
+      }
       if (categoryFilter !== 'all' && t.category !== categoryFilter) return false;
       if (accountFilter !== 'all' && t.account_id !== accountFilter) return false;
       if (q) {
         const acc = accountById.get(t.account_id || '');
-        const accTitle = acc ? `${getAccountDisplay(acc).title} ${acc.name}` : '';
-        const hay = `${t.note || ''} ${t.category} ${t.friend_name || ''} ${accTitle}`.toLowerCase();
+        const pairedAcc = paired?.account_id ? accountById.get(paired.account_id) : undefined;
+        const accTitle = [
+          acc ? `${getAccountDisplay(acc).title} ${acc.name}` : '',
+          pairedAcc ? `${getAccountDisplay(pairedAcc).title} ${pairedAcc.name}` : '',
+        ].join(' ');
+        const pairInfo = paired ? getCreditCardPaymentDisplayInfo(t, paired, accounts) : null;
+        const hay = `${t.note || ''} ${paired?.note || ''} ${pairInfo?.title || ''} ${pairInfo?.routeLabel || ''} ${t.category} ${t.friend_name || ''} ${accTitle}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [transactions, monthOnly, selectedMonth, typeFilter, categoryFilter, accountFilter, search, accountById]);
+  }, [transactions, accounts, monthOnly, selectedMonth, typeFilter, categoryFilter, accountFilter, search, accountById]);
 
-  const openEdit = (tx: Transaction) => {
+  const openEdit = (entry: CollapsedTransactionEntry) => {
+    const tx = entry.transaction;
     const txMonth = (tx.date || '').slice(0, 7);
     if (txMonth && isMonthLocked(txMonth)) {
       setUnlockMonthTarget(txMonth);
       return;
     }
     setEditError(null);
-    setEditingTx(tx);
+    setEditingEntry(entry);
     setEditAmount(String(tx.amount));
     setEditCategory(tx.category);
-    setEditNote(tx.note || '');
+    if (entry.pairedTransaction && isCreditCardPaymentTx(tx)) {
+      const bankLeg = tx.type === 'expense' ? tx : entry.pairedTransaction;
+      const cardLeg = tx.type === 'income' ? tx : entry.pairedTransaction;
+      const pairInfo = getCreditCardPaymentDisplayInfo(bankLeg, cardLeg, accounts);
+      setEditFromAccId(bankLeg.account_id || '');
+      setEditToCardId(cardLeg.account_id || '');
+      setEditNote(pairInfo.customNote || '');
+    } else {
+      setEditFromAccId(tx.account_id || '');
+      setEditToCardId('');
+      setEditNote(tx.note || '');
+    }
     setEditDate(tx.date);
     setEditType(tx.type);
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingTx) return;
-    const res = await updateTransactionOptimistic(editingTx.id, {
-      amount: Number(editAmount),
-      category: editCategory,
-      note: editNote || null,
-      date: editDate,
-      type: editType,
-    });
+    if (!editingEntry) return;
+    const tx = editingEntry.transaction;
+    const paired = editingEntry.pairedTransaction;
+    const isPairedCardBill = Boolean(paired && isCreditCardPaymentTx(tx));
+
+    const res =
+      isPairedCardBill && paired
+        ? await updateCreditCardPaymentPair({
+            bankTxId: tx.type === 'expense' ? tx.id : paired.id,
+            cardTxId: tx.type === 'income' ? tx.id : paired.id,
+            fromAccountId: editFromAccId,
+            creditCardId: editToCardId,
+            amount: Number(editAmount),
+            date: editDate,
+            note: editNote || null,
+          })
+        : await updateTransactionOptimistic(tx.id, {
+            amount: Number(editAmount),
+            category: editCategory,
+            note: editNote || null,
+            date: editDate,
+            type: editType,
+          });
     if (!res.success) {
       setEditError(res.error || 'Could not update transaction.');
       return;
     }
     setEditError(null);
-    setEditingTx(null);
+    setEditingEntry(null);
   };
 
-  const handleDeleteTx = async (tx: Transaction) => {
+  const handleDeleteEntry = async (entry: CollapsedTransactionEntry) => {
+    const tx = entry.transaction;
     const txMonth = (tx.date || '').slice(0, 7);
     if (txMonth && isMonthLocked(txMonth)) {
       setUnlockMonthTarget(txMonth);
       return;
     }
-    const res = await deleteTransactionOptimistic(tx.id);
+    const res =
+      entry.pairedTransaction && isCreditCardPaymentTx(tx)
+        ? await deleteCreditCardPaymentPair(
+            tx.type === 'expense' ? tx.id : entry.pairedTransaction.id,
+            tx.type === 'income' ? tx.id : entry.pairedTransaction.id
+          )
+        : await deleteTransactionOptimistic(tx.id);
     if (!res.success && res.error) {
       setInlineError(res.error);
     }
@@ -118,7 +188,7 @@ export const TransactionsPage: React.FC = () => {
         <div className="flex flex-wrap items-center gap-2">
           {monthOnly && <MonthYearPicker selectedMonth={selectedMonth} onChange={setSelectedMonth} />}
           <button
-            onClick={() => exportTransactionsCsv(filtered, accounts)}
+            onClick={() => exportTransactionsCsv(filtered.map((e) => e.transaction), accounts)}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[var(--surface)] border border-[var(--border)] hover:border-[var(--accent)] cursor-pointer transition"
           >
             <Download className="w-3.5 h-3.5" /> Export CSV
@@ -171,7 +241,7 @@ export const TransactionsPage: React.FC = () => {
           className="px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-xs outline-none"
         >
           <option value="all">All Categories</option>
-          {categories.map((c) => (
+          {allFilterCategories.map((c) => (
             <option key={c} value={c}>
               {c}
             </option>
@@ -204,12 +274,19 @@ export const TransactionsPage: React.FC = () => {
 
       {/* Transaction List */}
       <div className="card-surface rounded-2xl divide-y divide-[var(--border)] overflow-hidden">
-        {filtered.map((tx) => {
+        {filtered.map((entry) => {
+          const tx = entry.transaction;
+          const paired = entry.pairedTransaction;
+          const isCardBill = isCreditCardPaymentTx(tx);
+          const isCollapsedPair = Boolean(isCardBill && paired);
+          const pairInfo = isCollapsedPair
+            ? getCreditCardPaymentDisplayInfo(tx, paired, accounts)
+            : null;
           const isPositive =
             tx.type === 'income' ||
             tx.type === 'borrow_taken' ||
             tx.type === 'loan_repayment_received';
-          const spec = getCategoryIconSpec(tx.category);
+          const spec = getCategoryIconSpec(tx.category, tx.type);
           const CatIcon = spec.icon;
           const account = tx.account_id ? accountById.get(tx.account_id) : undefined;
           const accDisplay = account ? getAccountDisplay(account) : null;
@@ -229,7 +306,14 @@ export const TransactionsPage: React.FC = () => {
 
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">
-                    <p className="text-sm font-semibold truncate">{tx.note || tx.category}</p>
+                    <p className="text-sm font-semibold truncate">
+                      {pairInfo ? pairInfo.title : tx.note || tx.category}
+                    </p>
+                    {isCardBill ? (
+                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-[var(--accent-muted)] text-[var(--accent)] font-bold shrink-0">
+                        CARD BILL
+                      </span>
+                    ) : null}
                     {tx.id.startsWith('temp_') ? (
                       <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-500 font-semibold shrink-0">
                         Pending sync
@@ -246,6 +330,14 @@ export const TransactionsPage: React.FC = () => {
                     <span>•</span>
                     {tx.paid_by_friend ? (
                       <span>Paid by {tx.friend_name || 'Friend'}</span>
+                    ) : isCollapsedPair && pairInfo?.fromAccount && pairInfo?.toAccount ? (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-secondary)]">
+                        <BankLogo account={pairInfo.fromAccount} size={14} />
+                        <span>
+                          {getAccountDisplay(pairInfo.fromAccount).title} →{' '}
+                          {getAccountDisplay(pairInfo.toAccount).title}
+                        </span>
+                      </span>
                     ) : account && accDisplay ? (
                       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] font-medium text-[var(--text-secondary)]">
                         <BankLogo account={account} size={15} />
@@ -261,20 +353,26 @@ export const TransactionsPage: React.FC = () => {
               <div className="flex items-center gap-2.5 shrink-0">
                 <span
                   className="text-sm font-bold tabular-nums"
-                  style={{ color: isPositive ? 'var(--income)' : 'var(--expense)' }}
+                  style={{
+                    color: isCardBill
+                      ? 'var(--text-secondary)'
+                      : isPositive
+                      ? 'var(--income)'
+                      : 'var(--expense)',
+                  }}
                 >
-                  {isPositive ? '+' : '-'}
+                  {isCardBill ? '⇄ ' : isPositive ? '+' : '-'}
                   {formatCurrency(tx.amount)}
                 </span>
                 <button
-                  onClick={() => openEdit(tx)}
+                  onClick={() => openEdit(entry)}
                   className="p-1.5 rounded-lg hover:bg-[var(--surface-elevated)] text-[var(--text-secondary)] cursor-pointer transition"
                   title="Edit"
                 >
                   <Edit3 className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => handleDeleteTx(tx)}
+                  onClick={() => handleDeleteEntry(entry)}
                   className="p-1.5 rounded-lg hover:bg-[var(--expense-muted)] text-[var(--expense)] cursor-pointer transition"
                   title="Delete"
                 >
@@ -292,15 +390,19 @@ export const TransactionsPage: React.FC = () => {
       </div>
 
       {/* Edit Modal */}
-      {editingTx ? (
+      {editingEntry ? (
         <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
           <form
             onSubmit={handleSaveEdit}
             className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl w-full max-w-md p-5 space-y-4 shadow-2xl"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-base font-bold">Edit Transaction</h3>
-              <button type="button" onClick={() => setEditingTx(null)} className="cursor-pointer p-1 rounded-lg hover:bg-[var(--surface-elevated)]">
+              <h3 className="text-base font-bold">
+                {editingEntry.pairedTransaction && isCreditCardPaymentTx(editingEntry.transaction)
+                  ? 'Edit Card Bill Payment'
+                  : 'Edit Transaction'}
+              </h3>
+              <button type="button" onClick={() => setEditingEntry(null)} className="cursor-pointer p-1 rounded-lg hover:bg-[var(--surface-elevated)]">
                 <X className="w-5 h-5" />
               </button>
             </div>
@@ -331,21 +433,58 @@ export const TransactionsPage: React.FC = () => {
                 />
               </div>
             </div>
-            <div>
-              <label className="block text-xs text-[var(--text-secondary)] mb-1">Category</label>
-              <input
-                type="text"
-                value={editCategory}
-                onChange={(e) => setEditCategory(e.target.value)}
-                list="edit-category-suggestions"
-                className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-sm outline-none focus:border-[var(--accent)]"
-              />
-              <datalist id="edit-category-suggestions">
-                {categories.map((c) => (
-                  <option key={c} value={c} />
-                ))}
-              </datalist>
-            </div>
+            {editingEntry.pairedTransaction && isCreditCardPaymentTx(editingEntry.transaction) ? (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">Paid From</label>
+                  <select
+                    value={editFromAccId}
+                    onChange={(e) => setEditFromAccId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-sm outline-none focus:border-[var(--accent)]"
+                  >
+                    {accounts
+                      .filter((a) => a.type !== 'credit_card')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getAccountDisplay(a).title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs text-[var(--text-secondary)] mb-1">To Credit Card</label>
+                  <select
+                    value={editToCardId}
+                    onChange={(e) => setEditToCardId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-sm outline-none focus:border-[var(--accent)]"
+                  >
+                    {accounts
+                      .filter((a) => a.type === 'credit_card')
+                      .map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {getAccountDisplay(a).title}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <label className="block text-xs text-[var(--text-secondary)] mb-1">Category</label>
+                <input
+                  type="text"
+                  value={editCategory}
+                  onChange={(e) => setEditCategory(e.target.value)}
+                  list="edit-category-suggestions"
+                  className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-sm outline-none focus:border-[var(--accent)]"
+                />
+                <datalist id="edit-category-suggestions">
+                  {(editType === 'income' ? incomeCategories : categories).map((c) => (
+                    <option key={c} value={c} />
+                  ))}
+                </datalist>
+              </div>
+            )}
             <div>
               <label className="block text-xs text-[var(--text-secondary)] mb-1">Note</label>
               <input
@@ -358,7 +497,7 @@ export const TransactionsPage: React.FC = () => {
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setEditingTx(null)}
+                onClick={() => setEditingEntry(null)}
                 className="px-4 py-2 rounded-xl text-xs font-semibold border border-[var(--border)] cursor-pointer hover:bg-[var(--surface-elevated)]"
               >
                 Cancel

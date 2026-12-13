@@ -7,8 +7,126 @@ import type {
   Loan,
   LoanPayment,
   Transaction,
+  TransactionType,
 } from '../types/database';
 import { calculateOutstanding, toPaise, fromPaise } from './loans';
+
+export interface AccountCalibrationStatus {
+  isCalibratedActive: boolean;
+  ledgerBalance: number;
+  calibratedBalance: number | null;
+  effectiveBalance: number;
+  signedDiff: number;
+  unloggedAmount: number;
+  hasUnloggedGap: boolean;
+  neededDirection: 'outflow' | 'inflow' | null;
+  neededLabel: string;
+  recommendedTxType: 'expense' | 'income';
+}
+
+/**
+ * Returns the latest user-calibrated balance when an active calibration exists,
+ * otherwise falls back to the transaction-backed ledger balance (`current_balance`).
+ */
+export const getEffectiveAccountBalance = (acc: Account): number => {
+  if (
+    acc.calibrated_balance !== undefined &&
+    acc.calibrated_balance !== null &&
+    !isNaN(Number(acc.calibrated_balance))
+  ) {
+    return Number(acc.calibrated_balance);
+  }
+  return Number(acc.current_balance || 0);
+};
+
+/**
+ * Computes paise-exact calibration status and remaining unlogged transaction gap.
+ * Positive `signedDiff` (calibrated > ledger) means inflows need logging;
+ * negative `signedDiff` (calibrated < ledger) means outflows/spend need logging.
+ */
+export const getAccountCalibrationStatus = (acc: Account): AccountCalibrationStatus => {
+  const ledgerBalance = Number(acc.current_balance || 0);
+  const hasValidCalibrated =
+    acc.calibrated_balance !== undefined &&
+    acc.calibrated_balance !== null &&
+    !isNaN(Number(acc.calibrated_balance));
+  const calibratedBalance = hasValidCalibrated ? Number(acc.calibrated_balance) : null;
+  const effectiveBalance = hasValidCalibrated ? (calibratedBalance as number) : ledgerBalance;
+
+  const diffPaise = hasValidCalibrated
+    ? toPaise(calibratedBalance as number) - toPaise(ledgerBalance)
+    : 0;
+  const signedDiff = fromPaise(diffPaise);
+  const unloggedAmount = Math.abs(signedDiff);
+  const hasUnloggedGap = hasValidCalibrated && diffPaise !== 0;
+
+  let neededDirection: 'outflow' | 'inflow' | null = null;
+  if (hasUnloggedGap) {
+    neededDirection = diffPaise < 0 ? 'outflow' : 'inflow';
+  }
+
+  let neededLabel = '';
+  if (neededDirection === 'outflow') {
+    neededLabel = acc.type === 'credit_card' ? 'Card Spend / Expense' : 'Expense / Outflow';
+  } else if (neededDirection === 'inflow') {
+    neededLabel = acc.type === 'credit_card' ? 'Payment / Refund' : 'Income / Inflow';
+  }
+
+  return {
+    isCalibratedActive: hasValidCalibrated,
+    ledgerBalance,
+    calibratedBalance,
+    effectiveBalance,
+    signedDiff,
+    unloggedAmount,
+    hasUnloggedGap,
+    neededDirection,
+    neededLabel,
+    recommendedTxType: neededDirection === 'inflow' ? 'income' : 'expense',
+  };
+};
+
+/**
+ * Projects the remaining unlogged calibration gap after applying a prospective transaction.
+ */
+export const projectCalibrationRemainingAfterTx = (params: {
+  status: AccountCalibrationStatus;
+  txType: TransactionType;
+  amount: number;
+  isPaidByFriend?: boolean;
+}): {
+  projectedSignedDiff: number;
+  projectedRemaining: number;
+  projectedDirection: 'outflow' | 'inflow' | null;
+  willCloseGap: boolean;
+} => {
+  const { status, txType, amount, isPaidByFriend } = params;
+  if (!status.hasUnloggedGap || status.calibratedBalance === null || isPaidByFriend || isNaN(amount) || amount <= 0) {
+    return {
+      projectedSignedDiff: status.signedDiff,
+      projectedRemaining: status.unloggedAmount,
+      projectedDirection: status.neededDirection,
+      willCloseGap: false,
+    };
+  }
+
+  let delta = 0;
+  if (txType === 'income' || txType === 'borrow_taken' || txType === 'loan_repayment_received') {
+    delta = amount;
+  } else if (txType === 'expense' || txType === 'borrow_given' || txType === 'loan_repayment_sent') {
+    delta = -amount;
+  }
+
+  const nextLedgerPaise = toPaise(status.ledgerBalance) + toPaise(delta);
+  const nextDiffPaise = toPaise(status.calibratedBalance) - nextLedgerPaise;
+  const projectedSignedDiff = fromPaise(nextDiffPaise);
+  return {
+    projectedSignedDiff,
+    projectedRemaining: Math.abs(projectedSignedDiff),
+    projectedDirection: nextDiffPaise === 0 ? null : nextDiffPaise < 0 ? 'outflow' : 'inflow',
+    willCloseGap: nextDiffPaise === 0,
+  };
+};
 
 export const getCurrentMonthString = (): string => {
   const d = new Date();
@@ -82,7 +200,7 @@ export const calculateNetWorth = (
 ): number => {
   const liquidTotal = accounts
     .filter((a) => a.type === 'bank' || a.type === 'cash')
-    .reduce((sum, a) => sum + Number(a.current_balance || 0), 0);
+    .reduce((sum, a) => sum + getEffectiveAccountBalance(a), 0);
 
   let lentPaise = 0;
   let borrowedPaise = 0;
@@ -95,7 +213,7 @@ export const calculateNetWorth = (
 
   const totalCreditDebt = accounts
     .filter((a) => a.type === 'credit_card')
-    .reduce((sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))), 0);
+    .reduce((sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))), 0);
 
   return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
 };
@@ -194,7 +312,6 @@ export const calculateCreditCardCycleDues = (
     current_statement_date?: string | null;
   }
 ): CreditCardCycleDues => {
-  const totalDues = Math.abs(Math.min(0, Number(card.current_balance || 0)));
   const rawBDay = card.billing_cycle_day ?? fallbackMeta?.billing_cycle_day;
   const rawPDay = card.payment_due_day ?? fallbackMeta?.payment_due_day;
   const bDay = rawBDay != null && !isNaN(Number(rawBDay)) ? Number(rawBDay) : null;
@@ -202,6 +319,10 @@ export const calculateCreditCardCycleDues = (
 
   const currentMonthFirstDay = `${getCurrentMonthString()}-01`;
   const isPastMonthSnapshot = Boolean(refDateStr && refDateStr < currentMonthFirstDay);
+  const effectiveBal = isPastMonthSnapshot
+    ? Number(card.current_balance || 0)
+    : getEffectiveAccountBalance(card);
+  const totalDues = Math.abs(Math.min(0, effectiveBal));
 
   if (isPastMonthSnapshot || !bDay || bDay < 1 || bDay > 31 || totalDues <= 0) {
     return {
@@ -346,7 +467,12 @@ export const getHistoricalAccountBalances = (
 ): Account[] => {
   const currentMonth = getCurrentMonthString();
   if (month > currentMonth) {
-    return accounts.map((acc) => ({ ...acc, current_balance: 0 }));
+    return accounts.map((acc) => ({
+      ...acc,
+      current_balance: 0,
+      calibrated_balance: null,
+      calibrated_at: null,
+    }));
   }
   if (month === currentMonth) {
     return accounts;
@@ -385,11 +511,21 @@ export const getHistoricalAccountBalances = (
 
   return accounts.map((acc) => {
     if (acc.created_at && acc.created_at.slice(0, 7) > month) {
-      return { ...acc, current_balance: 0 };
+      return {
+        ...acc,
+        current_balance: 0,
+        calibrated_balance: null,
+        calibrated_at: null,
+      };
     }
     const futureDelta = deltasByAccount[acc.id] || 0;
     const closingBalance = Number(acc.current_balance || 0) - futureDelta;
-    return { ...acc, current_balance: closingBalance };
+    return {
+      ...acc,
+      current_balance: closingBalance,
+      calibrated_balance: null,
+      calibrated_at: null,
+    };
   });
 };
 
@@ -489,4 +625,296 @@ export const calculateHistoricalNetWorth = (
     .reduce((sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))), 0);
 
   return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
+};
+
+export const CREDIT_CARD_PAYMENT_CATEGORY = 'Credit Card Payment';
+
+export const isCreditCardPaymentTx = (
+  tx: Pick<Transaction, 'category'> | null | undefined
+): boolean => (tx?.category || '').trim().toLowerCase() === 'credit card payment';
+
+export const DEFAULT_INCOME_CATEGORIES_LIST: string[] = [
+  'Pocket Money',
+  'Salary',
+  'Freelance',
+  'Investments',
+  'Gift',
+  'Refund',
+  'Cashback',
+  'Reward Redemption',
+  'Other',
+];
+
+/**
+ * Merges user-saved customizable income categories with defaults while
+ * excluding non-income transfer/placeholder entries like Credit Card Payment.
+ */
+export const mergeIncomeCategoriesWithDefaults = (
+  savedCategories?: string[] | null,
+  deletedCategories?: string[] | null
+): string[] => {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const deletedSet = new Set<string>(
+    (deletedCategories || []).map((c) => (c || '').trim().toLowerCase())
+  );
+
+  const addCat = (c?: string | null) => {
+    if (!c) return;
+    const clean = c.trim();
+    const lower = clean.toLowerCase();
+    if (
+      !clean ||
+      lower === 'credit card payment' ||
+      lower === 'overall budget' ||
+      lower === 'uncategorized'
+    ) {
+      return;
+    }
+    if (deletedSet.has(lower)) return;
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      merged.push(clean);
+    }
+  };
+
+  const hasUserSaved = Array.isArray(savedCategories) && savedCategories.length > 0;
+  if (hasUserSaved) {
+    savedCategories.forEach(addCat);
+  }
+  if (!hasUserSaved || merged.length === 0) {
+    DEFAULT_INCOME_CATEGORIES_LIST.forEach(addCat);
+  }
+
+  if (!seen.has('other') && !seen.has('others')) {
+    seen.add('other');
+    merged.push('Other');
+  }
+  return merged;
+};
+
+export interface CreditCardPaymentPair {
+  bankTx: Transaction;
+  cardTx: Transaction;
+}
+
+export interface CollapsedTransactionEntry {
+  transaction: Transaction;
+  pairedTransaction?: Transaction;
+}
+
+const AUTO_CC_NOTE_RE = /^(?:Bill payment (?:to|from) .+|CC Bill Payment|Payment received)$/i;
+
+export const isAutoGeneratedCardBillNote = (note?: string | null): boolean => {
+  const clean = (note || '').trim();
+  if (!clean) return true;
+  return AUTO_CC_NOTE_RE.test(clean);
+};
+
+/**
+ * Deterministically pairs outgoing Bank/Cash 'Credit Card Payment' expenses with their
+ * corresponding incoming Credit Card 'Credit Card Payment' entries.
+ */
+export const buildCreditCardPaymentPairIndex = (
+  transactions: Transaction[],
+  accounts: Account[] = []
+): {
+  partnerByTxId: Map<string, Transaction>;
+  pairs: CreditCardPaymentPair[];
+} => {
+  const accountById = new Map<string, Account>();
+  accounts.forEach((a) => accountById.set(a.id, a));
+
+  const ccExpenseLegs: Transaction[] = [];
+  const ccIncomeLegs: Transaction[] = [];
+
+  for (const tx of transactions) {
+    if (!isCreditCardPaymentTx(tx)) continue;
+    if (tx.type === 'expense') ccExpenseLegs.push(tx);
+    else if (tx.type === 'income') ccIncomeLegs.push(tx);
+  }
+
+  type Candidate = {
+    bankIdx: number;
+    cardIdx: number;
+    score: number;
+    timeDiffMs: number;
+  };
+
+  const candidates: Candidate[] = [];
+  const MAX_PAIR_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+  for (let i = 0; i < ccExpenseLegs.length; i++) {
+    const exp = ccExpenseLegs[i];
+    const expDate = (exp.date || '').slice(0, 10);
+    const expPaise = toPaise(Number(exp.amount || 0));
+    if (!expDate || expPaise <= 0) continue;
+
+    const expAcc = exp.account_id ? accountById.get(exp.account_id) : undefined;
+    const expTime = exp.created_at ? new Date(exp.created_at).getTime() : NaN;
+
+    for (let j = 0; j < ccIncomeLegs.length; j++) {
+      const inc = ccIncomeLegs[j];
+      const incDate = (inc.date || '').slice(0, 10);
+      if (expDate !== incDate) continue;
+      if (toPaise(Number(inc.amount || 0)) !== expPaise) continue;
+      if (exp.account_id && inc.account_id && exp.account_id === inc.account_id) continue;
+
+      const incAcc = inc.account_id ? accountById.get(inc.account_id) : undefined;
+      if (expAcc && expAcc.type === 'credit_card') continue;
+      if (incAcc && incAcc.type !== 'credit_card') continue;
+
+      const incTime = inc.created_at ? new Date(inc.created_at).getTime() : NaN;
+      const timeDiffMs =
+        !isNaN(expTime) && !isNaN(incTime) ? Math.abs(expTime - incTime) : 0;
+
+      const expNote = (exp.note || '').trim().toLowerCase();
+      const incNote = (inc.note || '').trim().toLowerCase();
+      const expAccName = (expAcc?.name || '').trim().toLowerCase();
+      const incAccName = (incAcc?.name || '').trim().toLowerCase();
+
+      const mentionsTarget = Boolean(incAccName && expNote.includes(incAccName));
+      const mentionsSource = Boolean(expAccName && incNote.includes(expAccName));
+      const sameCustomNote =
+        Boolean(expNote) &&
+        expNote === incNote &&
+        !isAutoGeneratedCardBillNote(expNote);
+
+      if (timeDiffMs > MAX_PAIR_WINDOW_MS && !(mentionsTarget && mentionsSource) && !sameCustomNote) {
+        continue;
+      }
+
+      let score = 0;
+      if (incAcc?.type === 'credit_card') score += 20;
+      if (expAcc && expAcc.type !== 'credit_card') score += 20;
+      if (mentionsTarget) score += 30;
+      if (mentionsSource) score += 30;
+      if (sameCustomNote) score += 25;
+      // Prefer closer creation timestamps
+      score -= Math.min(19, Math.floor(timeDiffMs / 1000));
+
+      candidates.push({ bankIdx: i, cardIdx: j, score, timeDiffMs });
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score || a.timeDiffMs - b.timeDiffMs);
+
+  const usedBank = new Set<number>();
+  const usedCard = new Set<number>();
+  const partnerByTxId = new Map<string, Transaction>();
+  const pairs: CreditCardPaymentPair[] = [];
+
+  for (const c of candidates) {
+    if (usedBank.has(c.bankIdx) || usedCard.has(c.cardIdx)) continue;
+    usedBank.add(c.bankIdx);
+    usedCard.add(c.cardIdx);
+    const bankTx = ccExpenseLegs[c.bankIdx];
+    const cardTx = ccIncomeLegs[c.cardIdx];
+    partnerByTxId.set(bankTx.id, cardTx);
+    partnerByTxId.set(cardTx.id, bankTx);
+    pairs.push({ bankTx, cardTx });
+  }
+
+  return { partnerByTxId, pairs };
+};
+
+export const findPairedCreditCardPayment = (
+  tx: Transaction,
+  transactions: Transaction[],
+  accounts: Account[] = []
+): Transaction | null => {
+  if (!isCreditCardPaymentTx(tx)) return null;
+  const { partnerByTxId } = buildCreditCardPaymentPairIndex(transactions, accounts);
+  return partnerByTxId.get(tx.id) || null;
+};
+
+/**
+ * Collapses paired Bank+Card 'Credit Card Payment' rows into single entries for unified feeds.
+ * Always emits the outgoing bank/cash leg as `transaction` with `pairedTransaction` set to the card leg.
+ */
+export const collapseCreditCardPaymentPairs = (
+  transactions: Transaction[],
+  accounts: Account[] = []
+): CollapsedTransactionEntry[] => {
+  const { partnerByTxId } = buildCreditCardPaymentPairIndex(transactions, accounts);
+  const emittedPairIds = new Set<string>();
+  const result: CollapsedTransactionEntry[] = [];
+
+  for (const tx of transactions) {
+    const partner = partnerByTxId.get(tx.id);
+    if (!partner) {
+      result.push({ transaction: tx });
+      continue;
+    }
+
+    if (emittedPairIds.has(tx.id) || emittedPairIds.has(partner.id)) {
+      continue;
+    }
+
+    const bankTx = tx.type === 'expense' ? tx : partner;
+    const cardTx = tx.type === 'expense' ? partner : tx;
+    emittedPairIds.add(bankTx.id);
+    emittedPairIds.add(cardTx.id);
+    result.push({ transaction: bankTx, pairedTransaction: cardTx });
+  }
+
+  return result;
+};
+
+export const getCreditCardPaymentDisplayInfo = (
+  tx: Transaction,
+  pairedTx: Transaction | undefined,
+  accounts: Account[]
+): {
+  title: string;
+  routeLabel: string | null;
+  fromAccount: Account | undefined;
+  toAccount: Account | undefined;
+  customNote: string | null;
+} => {
+  const bankTx = tx.type === 'expense' ? tx : pairedTx;
+  const cardTx = tx.type === 'income' ? tx : pairedTx;
+  const fromAccount = bankTx?.account_id ? accounts.find((a) => a.id === bankTx.account_id) : undefined;
+  const toAccount = cardTx?.account_id ? accounts.find((a) => a.id === cardTx.account_id) : undefined;
+
+  const candidateNote = [bankTx?.note, cardTx?.note].find(
+    (n) => n && n.trim().length > 0 && !isAutoGeneratedCardBillNote(n)
+  );
+  const customNote = candidateNote ? candidateNote.trim() : null;
+
+  const fromName = fromAccount?.name || null;
+  const toName = toAccount?.name || null;
+  const routeLabel =
+    fromName && toName ? `${fromName} → ${toName}` : toName ? `To ${toName}` : fromName ? `From ${fromName}` : null;
+
+  const title = customNote || (toName ? `Card Bill • ${toName}` : 'Credit Card Payment');
+
+  return {
+    title,
+    routeLabel,
+    fromAccount,
+    toAccount,
+    customNote,
+  };
+};
+
+/**
+ * Computes operating Income & Expense totals excluding 'Credit Card Payment' internal debt settlements.
+ */
+export const computeCashflowTotals = (transactions: Transaction[]) => {
+  let totalIncome = 0;
+  let totalExpense = 0;
+  let totalLent = 0;
+  let totalBorrowed = 0;
+
+  for (const tx of transactions) {
+    const amt = Number(tx.amount || 0);
+    if (isCreditCardPaymentTx(tx)) continue;
+    if (tx.type === 'income') totalIncome += amt;
+    else if (tx.type === 'expense') totalExpense += amt;
+    else if (tx.type === 'borrow_given') totalLent += amt;
+    else if (tx.type === 'borrow_taken') totalBorrowed += amt;
+  }
+
+  return { totalIncome, totalExpense, totalLent, totalBorrowed };
 };

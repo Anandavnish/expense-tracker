@@ -83,6 +83,7 @@ export const DashboardPage: React.FC = () => {
   const [sourcesPresetType, setSourcesPresetType] = useState<AccountType>('bank');
 
   const [categoriesModalOpen, setCategoriesModalOpen] = useState(false);
+  const [categoriesModalTab, setCategoriesModalTab] = useState<'expense' | 'income'>('expense');
 
   const [payCcCard, setPayCcCard] = useState<Account | null>(null);
   const [payFromId, setPayFromId] = useState('');
@@ -1311,7 +1312,10 @@ export const DashboardPage: React.FC = () => {
 
           <button
             type="button"
-            onClick={() => setCategoriesModalOpen(true)}
+            onClick={() => {
+              setCategoriesModalTab('expense');
+              setCategoriesModalOpen(true);
+            }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[var(--surface-elevated)] border border-[var(--border)] text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
           >
             <Edit3 className="w-3.5 h-3.5" />
@@ -1467,6 +1471,7 @@ export const DashboardPage: React.FC = () => {
       {/* Manage Categories Modal */}
       <ManageCategoriesModal
         isOpen={categoriesModalOpen}
+        initialTab={categoriesModalTab}
         onClose={() => setCategoriesModalOpen(false)}
       />
 

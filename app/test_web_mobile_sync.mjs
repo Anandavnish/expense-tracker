@@ -38,6 +38,12 @@ const {
   calculateNetWorth,
   calculateCreditCardCycleDues,
   parseBorrowDetails,
+  isCreditCardPaymentTx,
+  mergeIncomeCategoriesWithDefaults,
+  collapseCreditCardPaymentPairs,
+  findPairedCreditCardPayment,
+  getCreditCardPaymentDisplayInfo,
+  computeCashflowTotals,
 } = await import('./src/utils/financeMath.ts');
 
 const {
@@ -593,5 +599,159 @@ for (const [styleName, styleObj] of Object.entries(THEME_STYLES)) {
   }
 }
 console.log('✅ Test 5 Passed: All 6 theme palettes pass WCAG AA/AAA text & button contrast');
+
+// 6. Credit Card Bill Pairing, Cashflow Totals Exclusion, and Pocket Money Income Categories
+const bankAcc = {
+  id: 'acc_sbi',
+  user_id: 'u1',
+  name: 'SBI',
+  type: 'bank',
+  current_balance: 15000,
+  credit_limit: null,
+  created_at: '',
+  updated_at: '',
+};
+const cardAcc = {
+  id: 'acc_hdfc_cc',
+  user_id: 'u1',
+  name: 'HDFC Card',
+  type: 'credit_card',
+  current_balance: -5000,
+  credit_limit: 50000,
+  created_at: '',
+  updated_at: '',
+};
+const cardAcc2 = {
+  id: 'acc_axis_cc',
+  user_id: 'u1',
+  name: 'Axis Card',
+  type: 'credit_card',
+  current_balance: -2000,
+  credit_limit: 30000,
+  created_at: '',
+  updated_at: '',
+};
+
+const ccPairTxs = [
+  // Card leg slightly newer timestamp than bank leg (sequential DB insert order)
+  {
+    id: 'tx_card_1',
+    user_id: 'u1',
+    account_id: 'acc_hdfc_cc',
+    type: 'income',
+    amount: 5000,
+    category: 'Credit Card Payment',
+    note: 'Bill payment from SBI',
+    date: '2026-12-10',
+    source: 'manual',
+    created_at: '2026-12-10T10:00:01.000Z',
+  },
+  {
+    id: 'tx_bank_1',
+    user_id: 'u1',
+    account_id: 'acc_sbi',
+    type: 'expense',
+    amount: 5000,
+    category: 'Credit Card Payment',
+    note: 'Bill payment to HDFC Card',
+    date: '2026-12-10',
+    source: 'manual',
+    created_at: '2026-12-10T10:00:00.000Z',
+  },
+  // Second payment same day & same amount to a different card
+  {
+    id: 'tx_card_2',
+    user_id: 'u1',
+    account_id: 'acc_axis_cc',
+    type: 'income',
+    amount: 5000,
+    category: 'Credit Card Payment',
+    note: 'Bill payment from SBI',
+    date: '2026-12-10',
+    source: 'manual',
+    created_at: '2026-12-10T10:05:01.000Z',
+  },
+  {
+    id: 'tx_bank_2',
+    user_id: 'u1',
+    account_id: 'acc_sbi',
+    type: 'expense',
+    amount: 5000,
+    category: 'Credit Card Payment',
+    note: 'Bill payment to Axis Card',
+    date: '2026-12-10',
+    source: 'manual',
+    created_at: '2026-12-10T10:05:00.000Z',
+  },
+  // Real Pocket Money income and Food expense
+  {
+    id: 'tx_inc_1',
+    user_id: 'u1',
+    account_id: 'acc_sbi',
+    type: 'income',
+    amount: 3000,
+    category: 'Pocket Money',
+    note: 'Monthly pocket money',
+    date: '2026-12-01',
+    source: 'manual',
+    created_at: '2026-12-01T09:00:00.000Z',
+  },
+  {
+    id: 'tx_exp_1',
+    user_id: 'u1',
+    account_id: 'acc_hdfc_cc',
+    type: 'expense',
+    amount: 800,
+    category: 'Food',
+    note: 'Dinner',
+    date: '2026-12-02',
+    source: 'manual',
+    created_at: '2026-12-02T20:00:00.000Z',
+  },
+];
+
+assert.equal(isCreditCardPaymentTx(ccPairTxs[0]), true);
+assert.equal(isCreditCardPaymentTx(ccPairTxs[4]), false);
+
+const collapsed = collapseCreditCardPaymentPairs(ccPairTxs, [bankAcc, cardAcc, cardAcc2]);
+// 2 pairs (4 raw CC rows) -> 2 collapsed rows + 1 income + 1 expense = 4 total rows
+assert.equal(collapsed.length, 4);
+assert.equal(collapsed[0].transaction.id, 'tx_bank_1');
+assert.equal(collapsed[0].pairedTransaction?.id, 'tx_card_1');
+assert.equal(collapsed[1].transaction.id, 'tx_bank_2');
+assert.equal(collapsed[1].pairedTransaction?.id, 'tx_card_2');
+
+const paired1 = findPairedCreditCardPayment(ccPairTxs[0], ccPairTxs, [bankAcc, cardAcc, cardAcc2]);
+assert.equal(paired1?.id, 'tx_bank_1');
+const paired2 = findPairedCreditCardPayment(ccPairTxs[3], ccPairTxs, [bankAcc, cardAcc, cardAcc2]);
+assert.equal(paired2?.id, 'tx_card_2');
+
+const displayInfo1 = getCreditCardPaymentDisplayInfo(
+  collapsed[0].transaction,
+  collapsed[0].pairedTransaction,
+  [bankAcc, cardAcc, cardAcc2]
+);
+assert.equal(displayInfo1.routeLabel, 'SBI → HDFC Card');
+assert.equal(displayInfo1.title, 'Card Bill • HDFC Card');
+
+// Cashflow totals MUST exclude Credit Card Payment from BOTH totalIncome and totalExpense
+const cashflow = computeCashflowTotals(ccPairTxs);
+assert.equal(cashflow.totalIncome, 3000);
+assert.equal(cashflow.totalExpense, 800);
+
+// Customizable income categories include Pocket Money by default and exclude Credit Card Payment
+const defaultIncCats = mergeIncomeCategoriesWithDefaults(null, []);
+assert.equal(defaultIncCats[0], 'Pocket Money');
+assert.equal(defaultIncCats.includes('Allowance'), false);
+assert.equal(defaultIncCats.includes('Credit Card Payment'), false);
+assert.equal(defaultIncCats.includes('Other'), true);
+
+const customIncCats = mergeIncomeCategoriesWithDefaults(
+  ['Stipend', 'Pocket Money', 'Credit Card Payment', 'Freelance'],
+  ['freelance']
+);
+assert.deepEqual(customIncCats, ['Stipend', 'Pocket Money', 'Other']);
+
+console.log('✅ Test 6 Passed: Credit card bill pairing, income exclusion, and Pocket Money category defaults verified');
 
 console.log('\n🎉 ALL MOBILE + WEB SHARED SYNC TESTS PASSED!');

@@ -24,9 +24,13 @@ import { EditButton } from '../../components/EditButton';
 import {
   getCategoryIcon,
   getCategoryColor,
-  DEFAULT_INCOME_CATEGORIES,
   DEFAULT_BORROW_CATEGORIES,
 } from '../../utils/categoryIcons';
+import {
+  findPairedCreditCardPayment,
+  getCreditCardPaymentDisplayInfo,
+  isCreditCardPaymentTx,
+} from '../../utils/financeMath';
 import {
   getPersonNameFromTransaction,
   normalizePersonName,
@@ -49,10 +53,13 @@ export const TransactionDetailScreen = () => {
   );
   const accounts = useFinanceStore((s) => s.accounts);
   const categories = useFinanceStore((s) => s.categories);
+  const incomeCategories = useFinanceStore((s) => s.incomeCategories);
   const loans = useFinanceStore((s) => s.loans);
   const loanPayments = useFinanceStore((s) => s.loanPayments);
   const updateTransactionOptimistic = useFinanceStore((s) => s.updateTransactionOptimistic);
   const deleteTransactionOptimistic = useFinanceStore((s) => s.deleteTransactionOptimistic);
+  const updateCreditCardPaymentPair = useFinanceStore((s) => s.updateCreditCardPaymentPair);
+  const deleteCreditCardPaymentPair = useFinanceStore((s) => s.deleteCreditCardPaymentPair);
   const isMonthLocked = useFinanceStore((s) => s.isMonthLocked);
 
   const txMonth = useMemo(
@@ -80,6 +87,29 @@ export const TransactionDetailScreen = () => {
     () => accounts.find((a) => a.id === transaction?.account_id),
     [accounts, transaction?.account_id]
   );
+
+  const pairedSibling = useMemo(
+    () =>
+      transaction
+        ? findPairedCreditCardPayment(transaction, transactions, accounts)
+        : null,
+    [transaction, transactions, accounts]
+  );
+  const isCardBillPair = Boolean(
+    transaction && pairedSibling && isCreditCardPaymentTx(transaction)
+  );
+  const bankLeg = useMemo(() => {
+    if (!transaction || !isCardBillPair || !pairedSibling) return null;
+    return transaction.type === 'expense' ? transaction : pairedSibling;
+  }, [transaction, isCardBillPair, pairedSibling]);
+  const cardLeg = useMemo(() => {
+    if (!transaction || !isCardBillPair || !pairedSibling) return null;
+    return transaction.type === 'income' ? transaction : pairedSibling;
+  }, [transaction, isCardBillPair, pairedSibling]);
+  const pairInfo = useMemo(() => {
+    if (!bankLeg || !cardLeg) return null;
+    return getCreditCardPaymentDisplayInfo(bankLeg, cardLeg, accounts);
+  }, [bankLeg, cardLeg, accounts]);
 
   const linkedBorrow = useMemo(() => {
     // 1. Check if linked to a loan
@@ -158,25 +188,34 @@ export const TransactionDetailScreen = () => {
   const [editAmount, setEditAmount] = useState(() => (transaction ? String(transaction.amount) : ''));
   const [editType, setEditType] = useState<TransactionType>(() => transaction?.type || 'expense');
   const [editAccountId, setEditAccountId] = useState(() => transaction?.account_id || '');
+  const [editToCardId, setEditToCardId] = useState(() => cardLeg?.account_id || '');
   const [editCategory, setEditCategory] = useState(() => transaction?.category || '');
   const [editDate, setEditDate] = useState(() => transaction?.date || '');
-  const [editNote, setEditNote] = useState(() => transaction?.note || '');
+  const [editNote, setEditNote] = useState(() =>
+    isCardBillPair ? pairInfo?.customNote || '' : transaction?.note || ''
+  );
 
   const startEditing = () => {
     if (isLinkedToLoanOrPayment) return;
     if (transaction) {
       setEditAmount(String(transaction.amount));
       setEditType(transaction.type);
-      setEditAccountId(transaction.account_id || '');
+      setEditAccountId(isCardBillPair && bankLeg ? bankLeg.account_id || '' : transaction.account_id || '');
+      setEditToCardId(isCardBillPair && cardLeg ? cardLeg.account_id || '' : '');
       setEditCategory(transaction.category);
       setEditDate(transaction.date);
-      setEditNote(transaction.note || '');
+      setEditNote(isCardBillPair ? pairInfo?.customNote || '' : transaction.note || '');
     }
     setIsEditing(true);
   };
 
   const getAvailableCategoriesForEdit = () => {
-    if (editType === 'income') return DEFAULT_INCOME_CATEGORIES;
+    if (editType === 'income') {
+      if (transaction?.category && !incomeCategories.some((c) => c.toLowerCase() === transaction.category.toLowerCase())) {
+        return [transaction.category, ...incomeCategories];
+      }
+      return incomeCategories;
+    }
     if (editType === 'borrow_given' || editType === 'borrow_taken') return DEFAULT_BORROW_CATEGORIES;
     return categories;
   };
@@ -184,7 +223,7 @@ export const TransactionDetailScreen = () => {
   const handleTypeSelect = (newType: TransactionType) => {
     setEditType(newType);
     let available: string[];
-    if (newType === 'income') available = DEFAULT_INCOME_CATEGORIES;
+    if (newType === 'income') available = incomeCategories;
     else if (newType === 'borrow_given' || newType === 'borrow_taken') available = DEFAULT_BORROW_CATEGORIES;
     else available = categories;
 
@@ -228,11 +267,15 @@ export const TransactionDetailScreen = () => {
   const isIncome = transaction.type === 'income';
   const isExpense = transaction.type === 'expense';
   const isBorrowTaken = transaction.type === 'borrow_taken';
+  const isCardPaymentTx = isCreditCardPaymentTx(transaction);
 
   let amountPrefix = '';
   let amountColor: string = colors.textPrimary;
 
-  if (isIncome || isBorrowTaken) {
+  if (isCardPaymentTx) {
+    amountPrefix = '⇄ ';
+    amountColor = colors.textSecondary;
+  } else if (isIncome || isBorrowTaken) {
     amountPrefix = '+';
     amountColor = accent.hex;
   } else if (isExpense) {
@@ -288,10 +331,14 @@ export const TransactionDetailScreen = () => {
       return;
     }
     if (!editAccountId && !transaction.paid_by_friend) {
-      setErrorMessage('Please select a payment account');
+      setErrorMessage(isCardBillPair ? 'Please select the paying Bank/Cash account' : 'Please select a payment account');
       return;
     }
-    if (!editCategory.trim()) {
+    if (isCardBillPair && !editToCardId) {
+      setErrorMessage('Please select the Credit Card account');
+      return;
+    }
+    if (!editCategory.trim() && !isCardBillPair) {
       setErrorMessage('Please select a category');
       return;
     }
@@ -314,14 +361,25 @@ export const TransactionDetailScreen = () => {
     setErrorMessage(null);
     setIsSaving(true);
 
-    const res = await updateTransactionOptimistic(transaction.id, {
-      amount: numAmount,
-      type: editType,
-      account_id: editAccountId || transaction.account_id || (null as any),
-      category: editCategory.trim(),
-      date: editDate.trim(),
-      note: editNote.trim() || null,
-    });
+    const res =
+      isCardBillPair && bankLeg && cardLeg
+        ? await updateCreditCardPaymentPair({
+            bankTxId: bankLeg.id,
+            cardTxId: cardLeg.id,
+            fromAccountId: editAccountId,
+            creditCardId: editToCardId,
+            amount: numAmount,
+            date: editDate.trim(),
+            note: editNote.trim() || null,
+          })
+        : await updateTransactionOptimistic(transaction.id, {
+            amount: numAmount,
+            type: editType,
+            account_id: editAccountId || transaction.account_id || (null as any),
+            category: editCategory.trim(),
+            date: editDate.trim(),
+            note: editNote.trim() || null,
+          });
 
     setIsSaving(false);
 
@@ -335,7 +393,10 @@ export const TransactionDetailScreen = () => {
   // Handle Delete
   const handleDeleteConfirm = async () => {
     setIsDeleting(true);
-    const res = await deleteTransactionOptimistic(transaction.id);
+    const res =
+      isCardBillPair && bankLeg && cardLeg
+        ? await deleteCreditCardPaymentPair(bankLeg.id, cardLeg.id)
+        : await deleteTransactionOptimistic(transaction.id);
     setIsDeleting(false);
 
     if (res.success) {
@@ -429,8 +490,9 @@ export const TransactionDetailScreen = () => {
                 <View
                   style={[
                     styles.heroTypeBadge,
-                    isIncome && { backgroundColor: `${accent.hex}22` },
-                    isExpense && { backgroundColor: colors.alertMuted },
+                    isCardPaymentTx && { backgroundColor: `${accent.hex}22` },
+                    !isCardPaymentTx && isIncome && { backgroundColor: `${accent.hex}22` },
+                    !isCardPaymentTx && isExpense && { backgroundColor: colors.alertMuted },
                     (transaction.type === 'borrow_given' || transaction.type === 'borrow_taken') && {
                       backgroundColor: colors.warningMuted,
                     },
@@ -439,14 +501,15 @@ export const TransactionDetailScreen = () => {
                   <Text
                     style={[
                       styles.heroTypeBadgeText,
-                      isIncome && { color: accent.hex },
-                      isExpense && { color: colors.alert },
+                      isCardPaymentTx && { color: accent.hex },
+                      !isCardPaymentTx && isIncome && { color: accent.hex },
+                      !isCardPaymentTx && isExpense && { color: colors.alert },
                       (transaction.type === 'borrow_given' || transaction.type === 'borrow_taken') && {
                         color: colors.warning,
                       },
                     ]}
                   >
-                    {transaction.type.replace('_', ' ').toUpperCase()}
+                    {isCardPaymentTx ? 'CARD BILL' : transaction.type.replace('_', ' ').toUpperCase()}
                   </Text>
                 </View>
 
@@ -457,7 +520,11 @@ export const TransactionDetailScreen = () => {
                 </View>
               </View>
 
-              {transaction.note ? (
+              {isCardBillPair && pairInfo ? (
+                <Text style={styles.heroNoteTitle}>
+                  {pairInfo.customNote ? `"${pairInfo.customNote}"` : pairInfo.routeLabel || pairInfo.title}
+                </Text>
+              ) : transaction.note ? (
                 <Text style={styles.heroNoteTitle}>"{transaction.note}"</Text>
               ) : null}
             </View>
@@ -498,47 +565,89 @@ export const TransactionDetailScreen = () => {
             <View style={styles.sectionCard}>
               <Text style={styles.sectionHeaderTitle}>TRANSACTION INFORMATION</Text>
 
-              {/* Payment Account */}
-              <View style={styles.infoRow}>
-                <View style={styles.infoLabelGroup}>
-                  {transaction.paid_by_friend ? (
-                    <Ionicons name="people-outline" size={18} color={colors.warning} />
-                  ) : account ? (
-                    <BankLogo account={account} name={account.name} size={18} />
-                  ) : (
-                    <Ionicons name="wallet-outline" size={18} color={colors.textSecondary} />
-                  )}
-                  <Text style={styles.infoLabel}>Money Source</Text>
-                </View>
-                <View style={styles.infoValueRight}>
-                  {transaction.paid_by_friend ? (
-                    <>
-                      <Text style={[styles.infoValuePrimary, { color: linkedBorrow?.status === 'settled' ? colors.income : colors.warning }]}>
-                        Paid by {transaction.friend_name || 'Friend'}
-                      </Text>
-                      <View style={[styles.accountTypeTag, { backgroundColor: linkedBorrow?.status === 'settled' ? `${colors.income}20` : `${colors.warning}20` }]}>
-                        <Text style={[styles.accountTypeTagText, { color: linkedBorrow?.status === 'settled' ? colors.income : colors.warning }]}>
-                          {linkedBorrow?.status === 'settled' ? 'BORROWED DEBT (SETTLED)' : 'BORROWED DEBT (PENDING)'}
-                        </Text>
-                      </View>
-                      {account ? (
-                        <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 2 }}>
-                          Default Settlement: {account.name}
-                        </Text>
-                      ) : null}
-                    </>
-                  ) : (
-                    <>
-                      <Text style={styles.infoValuePrimary}>{account?.name || 'Unknown Account'}</Text>
+              {/* Payment Account / Linked Card Transfer */}
+              {isCardBillPair && pairInfo ? (
+                <>
+                  <View style={styles.infoRow}>
+                    <View style={styles.infoLabelGroup}>
+                      {pairInfo.fromAccount ? (
+                        <BankLogo account={pairInfo.fromAccount} name={pairInfo.fromAccount.name} size={18} />
+                      ) : (
+                        <Ionicons name="wallet-outline" size={18} color={colors.textSecondary} />
+                      )}
+                      <Text style={styles.infoLabel}>Paid From</Text>
+                    </View>
+                    <View style={styles.infoValueRight}>
+                      <Text style={styles.infoValuePrimary}>{pairInfo.fromAccount?.name || 'Bank / Cash'}</Text>
                       <View style={styles.accountTypeTag}>
                         <Text style={styles.accountTypeTagText}>
-                          {account?.type ? account.type.toUpperCase() : 'ACCOUNT'}
+                          {pairInfo.fromAccount?.type ? pairInfo.fromAccount.type.toUpperCase() : 'SOURCE'}
                         </Text>
                       </View>
-                    </>
-                  )}
+                    </View>
+                  </View>
+
+                  <View style={styles.divider} />
+
+                  <View style={styles.infoRow}>
+                    <View style={styles.infoLabelGroup}>
+                      {pairInfo.toAccount ? (
+                        <BankLogo account={pairInfo.toAccount} name={pairInfo.toAccount.name} size={18} />
+                      ) : (
+                        <Ionicons name="card-outline" size={18} color={colors.textSecondary} />
+                      )}
+                      <Text style={styles.infoLabel}>To Credit Card</Text>
+                    </View>
+                    <View style={styles.infoValueRight}>
+                      <Text style={styles.infoValuePrimary}>{pairInfo.toAccount?.name || 'Credit Card'}</Text>
+                      <View style={styles.accountTypeTag}>
+                        <Text style={styles.accountTypeTagText}>CREDIT CARD</Text>
+                      </View>
+                    </View>
+                  </View>
+                </>
+              ) : (
+                <View style={styles.infoRow}>
+                  <View style={styles.infoLabelGroup}>
+                    {transaction.paid_by_friend ? (
+                      <Ionicons name="people-outline" size={18} color={colors.warning} />
+                    ) : account ? (
+                      <BankLogo account={account} name={account.name} size={18} />
+                    ) : (
+                      <Ionicons name="wallet-outline" size={18} color={colors.textSecondary} />
+                    )}
+                    <Text style={styles.infoLabel}>Money Source</Text>
+                  </View>
+                  <View style={styles.infoValueRight}>
+                    {transaction.paid_by_friend ? (
+                      <>
+                        <Text style={[styles.infoValuePrimary, { color: linkedBorrow?.status === 'settled' ? colors.income : colors.warning }]}>
+                          Paid by {transaction.friend_name || 'Friend'}
+                        </Text>
+                        <View style={[styles.accountTypeTag, { backgroundColor: linkedBorrow?.status === 'settled' ? `${colors.income}20` : `${colors.warning}20` }]}>
+                          <Text style={[styles.accountTypeTagText, { color: linkedBorrow?.status === 'settled' ? colors.income : colors.warning }]}>
+                            {linkedBorrow?.status === 'settled' ? 'BORROWED DEBT (SETTLED)' : 'BORROWED DEBT (PENDING)'}
+                          </Text>
+                        </View>
+                        {account ? (
+                          <Text style={{ fontSize: 11, color: colors.textMuted, marginTop: 2 }}>
+                            Default Settlement: {account.name}
+                          </Text>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <Text style={styles.infoValuePrimary}>{account?.name || 'Unknown Account'}</Text>
+                        <View style={styles.accountTypeTag}>
+                          <Text style={styles.accountTypeTagText}>
+                            {account?.type ? account.type.toUpperCase() : 'ACCOUNT'}
+                          </Text>
+                        </View>
+                      </>
+                    )}
+                  </View>
                 </View>
-              </View>
+              )}
 
               <View style={styles.divider} />
 
@@ -587,7 +696,9 @@ export const TransactionDetailScreen = () => {
                   <Text style={styles.infoLabel}>Flow Direction</Text>
                 </View>
                 <Text style={styles.infoValuePrimary}>
-                  {isIncome
+                  {isCardPaymentTx
+                    ? 'Internal Card Bill Transfer (Excluded from Income/Spent)'
+                    : isIncome
                     ? 'Inflow (Credited)'
                     : isExpense
                     ? 'Outflow (Deducted)'
@@ -964,50 +1075,56 @@ export const TransactionDetailScreen = () => {
               />
             </View>
 
-            {/* Transaction Type Selector */}
-            <View style={styles.formField}>
-              <Text style={styles.formFieldLabel}>TRANSACTION TYPE</Text>
-              <View style={styles.typeSelectorRow}>
-                {(
-                  [
-                    { type: 'expense' as TransactionType, label: 'Expense' },
-                    { type: 'income' as TransactionType, label: 'Income' },
-                    { type: 'borrow_given' as TransactionType, label: 'Lent' },
-                    { type: 'borrow_taken' as TransactionType, label: 'Borrowed' },
-                  ] as const
-                ).map((t) => {
-                  const active = editType === t.type;
-                  return (
-                    <TouchableOpacity
-                      key={t.type}
-                      onPress={() => handleTypeSelect(t.type)}
-                      style={[
-                        styles.typePill,
-                        active && {
-                          borderColor: accent.hex,
-                          backgroundColor: `${accent.hex}22`,
-                        },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.typePillText,
-                          active && { color: accent.hex, fontWeight: '700' },
-                        ]}
-                      >
-                        {t.label}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </View>
-            </View>
+            {!isCardBillPair && (
+              <>
+                {/* Transaction Type Selector */}
+                <View style={styles.formField}>
+                  <Text style={styles.formFieldLabel}>TRANSACTION TYPE</Text>
+                  <View style={styles.typeSelectorRow}>
+                    {(
+                      [
+                        { type: 'expense' as TransactionType, label: 'Expense' },
+                        { type: 'income' as TransactionType, label: 'Income' },
+                        { type: 'borrow_given' as TransactionType, label: 'Lent' },
+                        { type: 'borrow_taken' as TransactionType, label: 'Borrowed' },
+                      ] as const
+                    ).map((t) => {
+                      const active = editType === t.type;
+                      return (
+                        <TouchableOpacity
+                          key={t.type}
+                          onPress={() => handleTypeSelect(t.type)}
+                          style={[
+                            styles.typePill,
+                            active && {
+                              borderColor: accent.hex,
+                              backgroundColor: `${accent.hex}22`,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.typePillText,
+                              active && { color: accent.hex, fontWeight: '700' },
+                            ]}
+                          >
+                            {t.label}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                </View>
+              </>
+            )}
 
             {/* Account Selector */}
             <View style={styles.formField}>
-              <Text style={styles.formFieldLabel}>PAYMENT ACCOUNT</Text>
+              <Text style={styles.formFieldLabel}>
+                {isCardBillPair ? 'PAY FROM (BANK / CASH)' : 'PAYMENT ACCOUNT'}
+              </Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
-                {accounts.map((acc) => {
+                {(isCardBillPair ? accounts.filter((a) => a.type !== 'credit_card') : accounts).map((acc) => {
                   const active = editAccountId === acc.id;
                   return (
                     <TouchableOpacity
@@ -1036,37 +1153,71 @@ export const TransactionDetailScreen = () => {
               </ScrollView>
             </View>
 
-            {/* Category Selector */}
-            <View style={styles.formField}>
-              <Text style={styles.formFieldLabel}>CATEGORY</Text>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
-                {getAvailableCategoriesForEdit().map((cat) => {
-                  const active = editCategory === cat;
-                  return (
-                    <TouchableOpacity
-                      key={cat}
-                      onPress={() => setEditCategory(cat)}
-                      style={[
-                        styles.chipPill,
-                        active && {
-                          borderColor: accent.hex,
-                          backgroundColor: `${accent.hex}22`,
-                        },
-                      ]}
-                    >
-                      <Text
+            {isCardBillPair ? (
+              <View style={styles.formField}>
+                <Text style={styles.formFieldLabel}>TO CREDIT CARD</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
+                  {accounts.filter((a) => a.type === 'credit_card').map((acc) => {
+                    const active = editToCardId === acc.id;
+                    return (
+                      <TouchableOpacity
+                        key={acc.id}
+                        onPress={() => setEditToCardId(acc.id)}
                         style={[
-                          styles.chipPillText,
-                          active && { color: accent.hex, fontWeight: '700' },
+                          styles.chipPill,
+                          active && {
+                            borderColor: accent.hex,
+                            backgroundColor: `${accent.hex}22`,
+                          },
                         ]}
                       >
-                        {cat}
-                      </Text>
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            </View>
+                        <BankLogo account={acc} size={16} style={{ marginRight: 6 }} />
+                        <Text
+                          style={[
+                            styles.chipPillText,
+                            active && { color: accent.hex, fontWeight: '700' },
+                          ]}
+                        >
+                          {acc.name}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            ) : (
+              /* Category Selector */
+              <View style={styles.formField}>
+                <Text style={styles.formFieldLabel}>CATEGORY</Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
+                  {getAvailableCategoriesForEdit().map((cat) => {
+                    const active = editCategory === cat;
+                    return (
+                      <TouchableOpacity
+                        key={cat}
+                        onPress={() => setEditCategory(cat)}
+                        style={[
+                          styles.chipPill,
+                          active && {
+                            borderColor: accent.hex,
+                            backgroundColor: `${accent.hex}22`,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.chipPillText,
+                            active && { color: accent.hex, fontWeight: '700' },
+                          ]}
+                        >
+                          {cat}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            )}
 
             {/* Date Input */}
             <View style={styles.formField}>
@@ -1147,13 +1298,18 @@ export const TransactionDetailScreen = () => {
               <Ionicons name="trash-outline" size={32} color={colors.alert} />
             </View>
 
-            <Text style={styles.modalTitle}>Delete Transaction?</Text>
+            <Text style={styles.modalTitle}>
+              {isCardBillPair ? 'Delete Card Bill Payment?' : 'Delete Transaction?'}
+            </Text>
             <Text style={styles.modalMessage}>
-              Are you sure you want to delete this transaction for{' '}
+              Are you sure you want to delete this {isCardBillPair ? 'credit card bill payment' : 'transaction'} for{' '}
               <Text style={{ fontWeight: '700', color: colors.textPrimary }}>
                 ₹{formattedAmount}
               </Text>
-              ? This action will reverse your account balance and recalculate your budgets.
+              ?{' '}
+              {isCardBillPair && pairInfo
+                ? `This will remove both linked entries (${pairInfo.fromAccount?.name || 'Source'} and ${pairInfo.toAccount?.name || 'Card'}) and reverse both balances.`
+                : 'This action will reverse your account balance and recalculate your budgets.'}
             </Text>
 
             <View style={styles.modalActionsRow}>

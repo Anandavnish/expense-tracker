@@ -22,6 +22,9 @@ import {
   useFinanceStore,
   getCurrentMonthString,
   getMonthLockStatus,
+  getEffectiveAccountBalance,
+  getAccountCalibrationStatus,
+  projectCalibrationRemainingAfterTx,
 } from '../../store/financeStore';
 import { useSettingsStore } from '../../store/settingsStore';
 import { SPACING, TYPOGRAPHY, ThemeColors } from '../../theme/tokens';
@@ -41,7 +44,11 @@ import { normalizeTimeTo24h } from '../../utils/transactionSort';
 import { parseReceiptWithGemini } from '../../services/geminiService';
 import { useMerchantRulesStore } from '../../store/merchantRulesStore';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
-import { getCategoryIcon, POPULAR_CATEGORY_TEMPLATES } from '../../utils/categoryIcons';
+import {
+  getCategoryIcon,
+  POPULAR_CATEGORY_TEMPLATES,
+  POPULAR_INCOME_TEMPLATES,
+} from '../../utils/categoryIcons';
 import { buildPersonLedgersFromLoans } from '../../utils/loans';
 
 interface AddTransactionScreenProps {
@@ -57,16 +64,6 @@ const formatLocalDate = (d: Date) => {
   const day = String(d.getDate()).padStart(2, '0');
   return `${year}-${month}-${day}`;
 };
-
-const INCOME_CATEGORIES = [
-  'Salary',
-  'Freelance',
-  'Investments',
-  'Allowance',
-  'Gift',
-  'Refund',
-  'Other',
-];
 
 const BORROW_CATEGORIES = [
   'Personal Loan',
@@ -92,12 +89,15 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
   const {
     accounts,
     categories,
+    incomeCategories,
     transactions,
     loans,
     loanPayments,
     addCategory,
+    addIncomeCategory,
     addTransactionOptimistic,
     addPaidByFriendExpenseOptimistic,
+    payCreditCardBill,
     createLoan,
     isMonthLocked,
   } = useFinanceStore();
@@ -106,6 +106,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
   const [friendPaidName, setFriendPaidName] = useState('');
   const [showAddCategoryModal, setShowAddCategoryModal] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
+  const [billFromAccountId, setBillFromAccountId] = useState('');
+  const [billToCardId, setBillToCardId] = useState('');
 
   const friendSuggestions = useMemo(() => {
     const names = new Set<string>();
@@ -294,10 +296,15 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
   // Automatically add newly detected category if it doesn't exist
   React.useEffect(() => {
-    if (params?.prefillCategory) {
-      const match = normalizeAndMatchCategory(params.prefillCategory, categories);
-      if (match.isNew) {
-        useFinanceStore.getState().addCategory(match.category);
+    if (params?.prefillCategory && params.prefillCategory.trim() !== 'Credit Card Payment') {
+      const targetList = params?.prefillType === 'income' ? incomeCategories : categories;
+      const match = normalizeAndMatchCategory(params.prefillCategory, targetList);
+      if (match.isNew && match.category !== 'Credit Card Payment') {
+        if (params?.prefillType === 'income') {
+          useFinanceStore.getState().addIncomeCategory(match.category);
+        } else {
+          useFinanceStore.getState().addCategory(match.category);
+        }
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -375,11 +382,20 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     }
 
     if (params.prefillCategory) {
-      const match = normalizeAndMatchCategory(params.prefillCategory, categories);
-      if (match.isNew) {
-        useFinanceStore.getState().addCategory(match.category);
+      if (params.prefillCategory.trim() === 'Credit Card Payment') {
+        setCategory('Credit Card Payment');
+      } else {
+        const targetList = params.prefillType === 'income' ? incomeCategories : categories;
+        const match = normalizeAndMatchCategory(params.prefillCategory, targetList);
+        if (match.isNew && match.category !== 'Credit Card Payment') {
+          if (params.prefillType === 'income') {
+            useFinanceStore.getState().addIncomeCategory(match.category);
+          } else {
+            useFinanceStore.getState().addCategory(match.category);
+          }
+        }
+        setCategory(match.category);
       }
-      setCategory(match.category);
       setCategoryTouched(false);
     }
 
@@ -641,11 +657,20 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       }
 
       if (parsed.suggestedCategory && !categoryTouched) {
-        const match = normalizeAndMatchCategory(parsed.suggestedCategory, categories);
-        if (match.isNew) {
-          useFinanceStore.getState().addCategory(match.category);
+        if (parsed.suggestedCategory.trim() === 'Credit Card Payment') {
+          setCategory('Credit Card Payment');
+        } else {
+          const targetList = parsed.suggestedType === 'income' ? incomeCategories : categories;
+          const match = normalizeAndMatchCategory(parsed.suggestedCategory, targetList);
+          if (match.isNew && match.category !== 'Credit Card Payment') {
+            if (parsed.suggestedType === 'income') {
+              useFinanceStore.getState().addIncomeCategory(match.category);
+            } else {
+              useFinanceStore.getState().addCategory(match.category);
+            }
+          }
+          setCategory(match.category);
         }
-        setCategory(match.category);
       }
 
       if (parsed.date) {
@@ -763,11 +788,20 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       }
 
       if (parsed.suggested_category) {
-        const match = normalizeAndMatchCategory(parsed.suggested_category, categories);
-        if (match.isNew) {
-          useFinanceStore.getState().addCategory(match.category);
+        if (parsed.suggested_category.trim() === 'Credit Card Payment') {
+          setCategory('Credit Card Payment');
+        } else {
+          const targetList = parsed.suggested_type === 'income' ? incomeCategories : categories;
+          const match = normalizeAndMatchCategory(parsed.suggested_category, targetList);
+          if (match.isNew && match.category !== 'Credit Card Payment') {
+            if (parsed.suggested_type === 'income') {
+              useFinanceStore.getState().addIncomeCategory(match.category);
+            } else {
+              useFinanceStore.getState().addCategory(match.category);
+            }
+          }
+          setCategory(match.category);
         }
-        setCategory(match.category);
         setCategoryTouched(false);
       }
 
@@ -815,6 +849,30 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
   const effectiveAccountId = selectedAccountId;
   const selectedAccount = accounts.find((a) => a.id === effectiveAccountId);
   const isCreditCard = selectedAccount?.type === 'credit_card';
+  const selectedAccountCalibration = useMemo(
+    () => (selectedAccount ? getAccountCalibrationStatus(selectedAccount) : null),
+    [selectedAccount]
+  );
+  const parsedTypedAmount = parseFloat(amount);
+  const projectedCalibration = useMemo(() => {
+    if (!selectedAccountCalibration?.hasUnloggedGap) return null;
+    return projectCalibrationRemainingAfterTx({
+      status: selectedAccountCalibration,
+      txType: type,
+      amount: parsedTypedAmount,
+      isPaidByFriend: PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend,
+    });
+  }, [selectedAccountCalibration, type, parsedTypedAmount, isPaidByFriend]);
+  const liquidAccounts = useMemo(
+    () => accounts.filter((a) => a.type !== 'credit_card'),
+    [accounts]
+  );
+  const creditCardAccounts = useMemo(
+    () => accounts.filter((a) => a.type === 'credit_card'),
+    [accounts]
+  );
+  const isCardBillPaymentMode =
+    category === 'Credit Card Payment' && (type === 'income' || type === 'expense');
 
   const handleDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
     if (Platform.OS === 'android') {
@@ -898,12 +956,16 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         !category ||
         category === 'Credit Card Payment' ||
         BORROW_CATEGORIES.includes(category) ||
-        INCOME_CATEGORIES.includes(category)
+        incomeCategories.includes(category)
       ) {
         setCategory(categories[0] || 'Food');
       }
     } else if (newType === 'income') {
-      setCategory(isCreditCard ? CREDIT_CARD_INCOME_CATEGORIES[0] : INCOME_CATEGORIES[0]);
+      setCategory(
+        isCreditCard
+          ? CREDIT_CARD_INCOME_CATEGORIES[0]
+          : incomeCategories[0] || 'Pocket Money'
+      );
     } else {
       setCategory(BORROW_CATEGORIES[0]);
     }
@@ -932,7 +994,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       });
       list = res;
     } else if (type === 'income') {
-      list = INCOME_CATEGORIES;
+      list = incomeCategories.filter((c) => c.trim() !== 'Credit Card Payment');
     } else {
       list = BORROW_CATEGORIES;
     }
@@ -945,11 +1007,96 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     return list;
   };
 
-  const handleSubmit = async () => {
+  const resetFormAfterSave = (stayForNext: boolean) => {
+    AsyncStorage.multiRemove([
+      '@add_transaction_screen_draft_v1',
+      '@pending_shared_transaction_draft_v1',
+    ]).catch(() => {});
+    setAmount('');
+    setNote('');
+    setPersonName('');
+    setFriendPaidName('');
+    setIsPaidByFriend(false);
+    setBillFromAccountId('');
+    setBillToCardId('');
+    setAmountTouched(false);
+    setNoteTouched(false);
+    setCategoryTouched(false);
+    setTypeTouched(false);
+    setExtractedText('');
+    setScannedImageUri(null);
+    setScannedBase64(null);
+    setScannedMimeType(undefined);
+    setParsedMerchant(undefined);
+
+    if (stayForNext) {
+      setScanToast(null);
+      scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+      return;
+    }
+
+    if (navigation.canGoBack()) {
+      navigation.goBack();
+    } else {
+      navigation.navigate('MainTabs', { screen: 'Dashboard' });
+    }
+  };
+
+  const handleSubmit = async (options?: { stayForNext?: boolean }) => {
+    const stayForNext = Boolean(options?.stayForNext);
     if (!user) return;
     const numAmount = parseFloat(amount);
     if (isNaN(numAmount) || numAmount <= 0) {
       setFormError('Please enter a valid amount greater than 0');
+      return;
+    }
+
+    if (isCardBillPaymentMode) {
+      const resolvedFromId = isCreditCard
+        ? billFromAccountId || (liquidAccounts.length === 1 ? liquidAccounts[0].id : '')
+        : effectiveAccountId;
+      const resolvedCardId = isCreditCard
+        ? effectiveAccountId
+        : billToCardId || (creditCardAccounts.length === 1 ? creditCardAccounts[0].id : '');
+
+      if (!resolvedFromId) {
+        setFormError('Please select the paying Bank or Cash account for this card bill payment');
+        return;
+      }
+      if (!resolvedCardId) {
+        setFormError('Please select which Credit Card this bill payment is for');
+        return;
+      }
+
+      const txMonth = date.substring(0, 7);
+      if (isMonthLocked(txMonth)) {
+        const lockStatus = getMonthLockStatus(txMonth);
+        const [yStr, mStr] = txMonth.split('-');
+        const d = new Date(parseInt(yStr, 10), parseInt(mStr, 10) - 1, 1);
+        const lockedName = d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+        setFormError(
+          lockStatus.isFullyClosed
+            ? `${lockedName} is permanently closed. Card payments cannot be logged to closed months.`
+            : `${lockedName} is currently locked. Unlock it first before logging card bill payments.`
+        );
+        return;
+      }
+
+      setFormError(null);
+      const res = await payCreditCardBill(
+        resolvedCardId,
+        resolvedFromId,
+        numAmount,
+        user.id,
+        date,
+        note.trim() || undefined
+      );
+      if (!res.success) {
+        setFormError(res.error || 'Failed to record credit card bill payment');
+        return;
+      }
+
+      resetFormAfterSave(stayForNext);
       return;
     }
 
@@ -1044,21 +1191,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       useMerchantRulesStore.getState().recordUserRule(parsedMerchant, category, type);
     }
 
-    // 3. Clear drafts and reset form and navigate back immediately (non-blocking)
-    AsyncStorage.multiRemove([
-      '@add_transaction_screen_draft_v1',
-      '@pending_shared_transaction_draft_v1',
-    ]).catch(() => {});
-    setAmount('');
-    setNote('');
-    setPersonName('');
-    setFriendPaidName('');
-    setIsPaidByFriend(false);
-    if (navigation.canGoBack()) {
-      navigation.goBack();
-    } else {
-      navigation.navigate('MainTabs', { screen: 'Dashboard' });
-    }
+    // 3. Clear drafts and reset form (optionally stay for rapid multi-entry calibration logging)
+    resetFormAfterSave(stayForNext);
   };
 
   return (
@@ -1285,6 +1419,69 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             />
           </View>
 
+            {selectedAccountCalibration?.hasUnloggedGap &&
+              !(PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) && (
+                <TouchableOpacity
+                  onPress={() => {
+                    const targetType = selectedAccountCalibration.recommendedTxType;
+                    handleTypeChange(targetType);
+                    setTypeTouched(true);
+                  }}
+                  activeOpacity={0.8}
+                  style={[
+                    styles.calibrationRemainingBtn,
+                    {
+                      backgroundColor: projectedCalibration?.willCloseGap
+                        ? colors.successMuted
+                        : colors.alertMuted,
+                      borderColor: projectedCalibration?.willCloseGap
+                        ? colors.success
+                        : colors.alert,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name={projectedCalibration?.willCloseGap ? 'checkmark-circle' : 'alert-circle'}
+                    size={16}
+                    color={projectedCalibration?.willCloseGap ? colors.success : colors.alert}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={[
+                        styles.calibrationRemainingTitle,
+                        {
+                          color: projectedCalibration?.willCloseGap ? colors.success : colors.alert,
+                        },
+                      ]}
+                    >
+                      {projectedCalibration?.willCloseGap
+                        ? `Closes ₹${selectedAccountCalibration.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })} calibration gap ✓`
+                        : `Need to log ₹${selectedAccountCalibration.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 2 })} • ${selectedAccountCalibration.neededLabel}`}
+                    </Text>
+                    {!projectedCalibration?.willCloseGap &&
+                    !isNaN(parsedTypedAmount) &&
+                    parsedTypedAmount > 0 &&
+                    projectedCalibration ? (
+                      <Text style={styles.calibrationRemainingSub}>
+                        After this entry: ₹
+                        {projectedCalibration.projectedRemaining.toLocaleString('en-IN', {
+                          maximumFractionDigits: 2,
+                        })}{' '}
+                        remaining (
+                        {projectedCalibration.projectedDirection === 'inflow'
+                          ? 'Inflow'
+                          : 'Outflow'}
+                        )
+                      </Text>
+                    ) : (
+                      <Text style={styles.calibrationRemainingSub}>
+                        Remaining calibrated gap • Amount stays open for split entries
+                      </Text>
+                    )}
+                  </View>
+                </TouchableOpacity>
+              )}
+
           {/* 3. Account / Money Source Picker (Source to deduct from - Wrapping Grid) */}
           <View style={styles.section}>
             <Text style={styles.sectionLabel}>
@@ -1296,7 +1493,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
               {accounts.map((acc) => {
                 const active = effectiveAccountId === acc.id;
                 const isCard = acc.type === 'credit_card';
-                const bal = Number(acc.current_balance || 0);
+                const bal = getEffectiveAccountBalance(acc);
+                const accCal = getAccountCalibrationStatus(acc);
                 const balText = isCard
                   ? bal < 0
                     ? `₹${Math.abs(bal).toLocaleString('en-IN')} Due`
@@ -1316,6 +1514,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                       active && {
                         borderColor: accent.hex,
                         backgroundColor: accent.hex + '14',
+                      },
+                      accCal.hasUnloggedGap && !active && {
+                        borderColor: colors.alert + '66',
                       },
                     ]}
                   >
@@ -1341,6 +1542,14 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                       >
                         {balText}
                       </Text>
+                      {accCal.hasUnloggedGap && (
+                        <Text
+                          style={[styles.sourceGapMiniText, { color: colors.alert }]}
+                          numberOfLines={1}
+                        >
+                          ₹{accCal.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 0 })} to log
+                        </Text>
+                      )}
                     </View>
 
                     {active && (
@@ -1603,7 +1812,88 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                 );
               })}
 
+              {(type === 'expense' || (type === 'income' && !isCreditCard)) && (
+                <TouchableOpacity
+                  onPress={() => {
+                    setNewCategoryName('');
+                    setShowAddCategoryModal(true);
+                  }}
+                  style={[
+                    styles.categoryPill,
+                    {
+                      borderStyle: 'dashed',
+                      borderColor: accent.hex,
+                      backgroundColor: accent.hex + '0D',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                    },
+                  ]}
+                >
+                  <Ionicons name="add" size={14} color={accent.hex} />
+                  <Text style={[styles.categoryPillText, { color: accent.hex, fontWeight: '700' }]}>
+                    Add
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
+
+            {isCardBillPaymentMode && (
+              <View style={[styles.friendBoxContainer, { marginTop: 10 }]}>
+                <Text style={styles.friendInputLabel}>
+                  {isCreditCard
+                    ? 'PAY CARD BILL FROM (BANK / CASH) *'
+                    : 'CREDIT CARD TO PAY *'}
+                </Text>
+                <View style={styles.moneySourcesGrid}>
+                  {(isCreditCard ? liquidAccounts : creditCardAccounts).map((acc) => {
+                    const activeId = isCreditCard
+                      ? billFromAccountId || (liquidAccounts.length === 1 ? liquidAccounts[0].id : '')
+                      : billToCardId || (creditCardAccounts.length === 1 ? creditCardAccounts[0].id : '');
+                    const active = activeId === acc.id;
+                    return (
+                      <TouchableOpacity
+                        key={acc.id}
+                        onPress={() => {
+                          setFormError(null);
+                          if (isCreditCard) setBillFromAccountId(acc.id);
+                          else setBillToCardId(acc.id);
+                        }}
+                        style={[
+                          styles.sourceCard,
+                          active && {
+                            borderColor: accent.hex,
+                            backgroundColor: accent.hex + '14',
+                          },
+                        ]}
+                      >
+                        <BankLogo account={acc} size={26} />
+                        <View style={styles.sourceTextCol}>
+                          <Text
+                            style={[
+                              styles.sourceName,
+                              active && { color: colors.textPrimary, fontWeight: '700' },
+                            ]}
+                            numberOfLines={1}
+                          >
+                            {acc.name}
+                          </Text>
+                        </View>
+                        {active && (
+                          <Ionicons name="checkmark-circle" size={15} color={accent.hex} />
+                        )}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+                <View style={[styles.friendInfoCallout, { marginTop: 8 }]}>
+                  <Ionicons name="swap-horizontal-outline" size={16} color={accent.hex} style={{ marginTop: 1 }} />
+                  <Text style={styles.friendInfoCalloutText}>
+                    Recorded as a single balanced card bill transfer — updates both balances without adding to your Income or Spent totals.
+                  </Text>
+                </View>
+              </View>
+            )}
           </View>
 
           {/* 5. Date & Calendar Picker */}
@@ -1861,13 +2151,36 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             />
           </View>
 
-          {/* Submit Button */}
+          {/* Submit Buttons */}
           <TactileButton
-            onPress={handleSubmit}
+            onPress={() => handleSubmit({ stayForNext: false })}
             style={[styles.submitBtn, { backgroundColor: accent.hex }]}
           >
             <Text style={styles.submitBtnText}>Save Transaction</Text>
           </TactileButton>
+
+          {selectedAccountCalibration?.hasUnloggedGap &&
+            !(PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) &&
+            !projectedCalibration?.willCloseGap && (
+              <TouchableOpacity
+                onPress={() => handleSubmit({ stayForNext: true })}
+                activeOpacity={0.8}
+                style={[
+                  styles.saveAndNextBtn,
+                  {
+                    borderColor: colors.alert,
+                    backgroundColor: colors.alertMuted,
+                  },
+                ]}
+              >
+                <Ionicons name="repeat-outline" size={16} color={colors.alert} />
+                <Text style={[styles.saveAndNextBtnText, { color: colors.alert }]}>
+                  {!isNaN(parsedTypedAmount) && parsedTypedAmount > 0 && projectedCalibration
+                    ? `Save & Log Next (₹${projectedCalibration.projectedRemaining.toLocaleString('en-IN', { maximumFractionDigits: 2 })} left)`
+                    : `Save & Log Next (${selectedAccountCalibration.neededLabel})`}
+                </Text>
+              </TouchableOpacity>
+            )}
         </KeyboardAwareScrollView>
 
         {/* Month Unlock Modal for Locked Month Redirection */}
@@ -1899,7 +2212,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
           <View style={styles.addCatModalBackdrop}>
             <View style={styles.addCatModalCard}>
               <View style={styles.addCatModalHeader}>
-                <Text style={styles.addCatModalTitle}>Add Category</Text>
+                <Text style={styles.addCatModalTitle}>
+                  {type === 'income' ? 'Add Income Category' : 'Add Expense Category'}
+                </Text>
                 <TouchableOpacity
                   onPress={() => setShowAddCategoryModal(false)}
                   hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -1910,13 +2225,15 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
               <Text style={styles.addCatSectionSub}>QUICK TEMPLATES</Text>
               <View style={styles.addCatTemplatesWrap}>
-                {POPULAR_CATEGORY_TEMPLATES.map((tmpl) => {
-                  const alreadyHas = categories.some((c) => c.toLowerCase() === tmpl.toLowerCase());
+                {(type === 'income' ? POPULAR_INCOME_TEMPLATES : POPULAR_CATEGORY_TEMPLATES).map((tmpl) => {
+                  const targetCats = type === 'income' ? incomeCategories : categories;
+                  const alreadyHas = targetCats.some((c) => c.toLowerCase() === tmpl.toLowerCase());
                   return (
                     <TouchableOpacity
                       key={tmpl}
                       onPress={() => {
-                        addCategory(tmpl);
+                        if (type === 'income') addIncomeCategory(tmpl);
+                        else addCategory(tmpl);
                         setCategory(tmpl);
                         setCategoryTouched(true);
                         setShowAddCategoryModal(false);
@@ -1927,7 +2244,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                       ]}
                     >
                       <Ionicons
-                        name={getCategoryIcon(tmpl)}
+                        name={getCategoryIcon(tmpl, type)}
                         size={12}
                         color={colors.textSecondary}
                         style={{ marginRight: 4 }}
@@ -1944,7 +2261,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
               <TextInput
                 value={newCategoryName}
                 onChangeText={setNewCategoryName}
-                placeholder="e.g. For friend, College fee..."
+                placeholder={type === 'income' ? 'e.g. Pocket Money, Stipend...' : 'e.g. For friend, College fee...'}
                 placeholderTextColor={colors.textMuted}
                 mode="outlined"
                 outlineColor={colors.border}
@@ -1965,7 +2282,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                   onPress={() => {
                     const trimmed = newCategoryName.trim();
                     if (!trimmed) return;
-                    addCategory(trimmed);
+                    if (type === 'income') addIncomeCategory(trimmed);
+                    else addCategory(trimmed);
                     setCategory(trimmed);
                     setCategoryTouched(true);
                     setNewCategoryName('');
@@ -2521,6 +2839,44 @@ function getStyles(colors: ThemeColors) {
       fontSize: 12,
       fontWeight: '700',
       color: colors.textInverse,
+    },
+    calibrationRemainingBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      borderWidth: 1,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      marginBottom: SPACING.md,
+    },
+    calibrationRemainingTitle: {
+      fontSize: 13,
+      fontWeight: '800',
+    },
+    calibrationRemainingSub: {
+      fontSize: 11,
+      color: colors.textSecondary,
+      marginTop: 2,
+    },
+    sourceGapMiniText: {
+      fontSize: 10,
+      fontWeight: '700',
+      marginTop: 2,
+    },
+    saveAndNextBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      borderWidth: 1,
+      borderRadius: 8,
+      paddingVertical: 12,
+      marginTop: SPACING.sm,
+    },
+    saveAndNextBtnText: {
+      fontSize: 13,
+      fontWeight: '700',
     },
   });
 }

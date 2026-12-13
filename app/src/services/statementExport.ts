@@ -4,7 +4,13 @@ import { Platform } from 'react-native';
 import * as Print from 'expo-print';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
-import { Transaction } from '../types/database';
+import { Account, Transaction } from '../types/database';
+import {
+  CollapsedTransactionEntry,
+  isCreditCardPaymentTx,
+  getCreditCardPaymentDisplayInfo,
+  computeCashflowTotals,
+} from '../utils/financeMath';
 
 export interface StatementExportOptions {
   userEmail: string;
@@ -15,6 +21,8 @@ export interface StatementExportOptions {
   categoriesFilterLabel: string;
   searchQuery?: string;
   transactions: Transaction[];
+  collapsedEntries?: CollapsedTransactionEntry[];
+  accounts?: Account[];
   accountMap: Record<string, string>;
   method?: 'save' | 'share' | 'auto';
 }
@@ -29,22 +37,18 @@ export function generateStatementHtml(options: StatementExportOptions): string {
     categoriesFilterLabel,
     searchQuery,
     transactions,
+    collapsedEntries,
+    accounts = [],
     accountMap,
   } = options;
 
-  // Calculate totals
-  let totalIncome = 0;
-  let totalExpense = 0;
-  let totalLent = 0;
-  let totalBorrowed = 0;
+  const entries: CollapsedTransactionEntry[] =
+    collapsedEntries || transactions.map((transaction) => ({ transaction }));
 
-  transactions.forEach((tx) => {
-    const amt = Number(tx.amount || 0);
-    if (tx.type === 'income') totalIncome += amt;
-    else if (tx.type === 'expense') totalExpense += amt;
-    else if (tx.type === 'borrow_given') totalLent += amt;
-    else if (tx.type === 'borrow_taken') totalBorrowed += amt;
-  });
+  // Calculate totals excluding internal Credit Card Payment debt settlements
+  const { totalIncome, totalExpense, totalLent, totalBorrowed } = computeCashflowTotals(
+    entries.map((e) => e.transaction)
+  );
 
   const netCashFlow = totalIncome - totalExpense;
   const netLentBorrowed = totalLent - totalBorrowed;
@@ -71,11 +75,14 @@ export function generateStatementHtml(options: StatementExportOptions): string {
   };
 
   // Generate table rows
-  const rowsHtml = transactions.length === 0
+  const rowsHtml = entries.length === 0
     ? `<tr><td colspan="7" style="text-align: center; padding: 32px; color: #64748B;">No transactions match the selected filter criteria.</td></tr>`
-    : transactions
-        .map((tx, idx) => {
+    : entries
+        .map((entry, idx) => {
+          const tx = entry.transaction;
+          const pairedTx = entry.pairedTransaction;
           const amt = Number(tx.amount || 0);
+          const isCardBill = isCreditCardPaymentTx(tx);
           const isIncome = tx.type === 'income';
           const isLent = tx.type === 'borrow_given';
           const isBorrowed = tx.type === 'borrow_taken';
@@ -86,7 +93,13 @@ export function generateStatementHtml(options: StatementExportOptions): string {
           let sign = '−';
           let amountColor = '#E11D48';
 
-          if (isIncome) {
+          if (isCardBill) {
+            typeBadgeBg = '#EEF2FF';
+            typeBadgeColor = '#4F46E5';
+            typeLabel = 'Card Bill';
+            sign = '⇄ ';
+            amountColor = '#475569';
+          } else if (isIncome) {
             typeBadgeBg = '#ECFDF5';
             typeBadgeColor = '#059669';
             typeLabel = 'Income';
@@ -106,10 +119,17 @@ export function generateStatementHtml(options: StatementExportOptions): string {
             amountColor = '#0284C7';
           }
 
+          const pairInfo =
+            isCardBill && pairedTx
+              ? getCreditCardPaymentDisplayInfo(tx, pairedTx, accounts)
+              : null;
+
           const accountName =
+            pairInfo?.routeLabel ||
             (tx as any).account?.name ||
             (tx.account_id ? accountMap[tx.account_id] : '') ||
             (tx.paid_by_friend ? `Paid by ${tx.friend_name || 'Friend'}` : 'Source Account');
+          const rowDescription = pairInfo ? pairInfo.title : tx.note || 'Unspecified';
           const rowBg = idx % 2 === 0 ? '#FFFFFF' : '#FAFAFA';
 
           // Extract time if available in created_at
@@ -131,7 +151,7 @@ export function generateStatementHtml(options: StatementExportOptions): string {
                 ${timeString ? `<div style="font-size: 10px; color: #94A3B8;">${timeString}</div>` : ''}
               </td>
               <td style="padding: 10px 12px; font-size: 12px; font-weight: 600; color: #0F172A;">
-                ${tx.note || 'Unspecified'}
+                ${rowDescription}
               </td>
               <td style="padding: 10px 12px; font-size: 11px; color: #475569;">
                 <span style="display: inline-block; padding: 2px 8px; border-radius: 4px; background: #F1F5F9; border: 1px solid #E2E8F0; font-weight: 500;">

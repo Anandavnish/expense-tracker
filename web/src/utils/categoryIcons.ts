@@ -26,6 +26,7 @@ import {
   ArrowDownCircle,
   ArrowLeftRight,
   Plane,
+  Wallet,
 } from 'lucide-react';
 import { getCategoryToken, LOCKED_FINANCIAL_TOKENS } from '@shared/theme/tokens';
 import type { TransactionType } from '@shared/types/database';
@@ -36,10 +37,12 @@ export function getCategoryLucideIcon(category: string, type?: TransactionType):
   const lower = (category || '').toLowerCase();
 
   if (type === 'income') {
+    if (lower.includes('pocket') || lower.includes('allowance')) return Wallet;
     if (lower.includes('salary')) return Banknote;
     if (lower.includes('freelance')) return Briefcase;
-    if (lower.includes('invest')) return TrendingUp;
-    if (lower.includes('gift')) return Gift;
+    if (lower.includes('stipend') || lower.includes('scholar')) return GraduationCap;
+    if (lower.includes('invest') || lower.includes('dividend')) return TrendingUp;
+    if (lower.includes('gift') || lower.includes('bonus')) return Gift;
     if (lower.includes('refund') || lower.includes('cashback')) return RefreshCw;
     if (lower.includes('card')) return CreditCard;
     return ArrowDownCircle;
@@ -145,4 +148,16 @@ export const POPULAR_CATEGORY_TEMPLATES = [
   'For Friends / Split',
   'Fitness & Gym',
   'Gadgets & Tech',
+] as const;
+
+export const POPULAR_INCOME_TEMPLATES = [
+  'Pocket Money',
+  'Allowance',
+  'Stipend',
+  'Scholarship',
+  'Bonus',
+  'Dividend',
+  'Side Hustle',
+  'Rental Income',
+  'Part-time',
 ] as const;

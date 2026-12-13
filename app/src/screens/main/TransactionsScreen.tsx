@@ -26,17 +26,23 @@ import {
 import { useSettingsStore } from '../../store/settingsStore';
 import { exportTransactionsStatement } from '../../services/statementExport';
 import { SPACING, TYPOGRAPHY, ThemeColors } from '../../theme/tokens';
-import { Transaction, TransactionType } from '../../types/database';
+import { TransactionType } from '../../types/database';
 import { TransactionRow } from '../../components/TransactionRow';
 import { TactileButton } from '../../components/TactileButton';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
 import { BankLogo } from '../../components/BankLogo';
 import {
   getCategoryIcon,
-  DEFAULT_INCOME_CATEGORIES,
   DEFAULT_BORROW_CATEGORIES,
 } from '../../utils/categoryIcons';
 import { compareTransactionsNewestFirst } from '../../utils/transactionSort';
+import {
+  CollapsedTransactionEntry,
+  collapseCreditCardPaymentPairs,
+  computeCashflowTotals,
+  getCreditCardPaymentDisplayInfo,
+  isCreditCardPaymentTx,
+} from '../../utils/financeMath';
 
 type DateFilterOption = 'this_month' | 'last_30_days' | 'all' | 'custom';
 type CategoryTab = 'all' | 'expense' | 'income' | 'borrow';
@@ -73,6 +79,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     transactions,
     accounts,
     categories,
+    incomeCategories,
     selectedMonth,
     isMonthLocked,
   } = useFinanceStore();
@@ -156,11 +163,16 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
   // Dynamic distinct categories grouped by transaction type
   const distinctCategoriesByTab = useMemo(() => {
     const expenseSet = new Set<string>(categories);
-    const incomeSet = new Set<string>(DEFAULT_INCOME_CATEGORIES);
+    const incomeSet = new Set<string>(incomeCategories);
     const borrowSet = new Set<string>(DEFAULT_BORROW_CATEGORIES);
+    let hasCardPaymentTx = false;
 
     transactions.forEach((tx) => {
       if (!tx.category) return;
+      if (isCreditCardPaymentTx(tx)) {
+        hasCardPaymentTx = true;
+        return;
+      }
       if (tx.type === 'expense') {
         expenseSet.add(tx.category);
       } else if (tx.type === 'income') {
@@ -173,7 +185,14 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     const expenseList = Array.from(expenseSet);
     const incomeList = Array.from(incomeSet);
     const borrowList = Array.from(borrowSet);
-    const allList = Array.from(new Set([...expenseList, ...incomeList, ...borrowList]));
+    const allList = Array.from(
+      new Set([
+        ...expenseList,
+        ...incomeList,
+        ...borrowList,
+        ...(hasCardPaymentTx ? ['Credit Card Payment'] : []),
+      ])
+    );
 
     return {
       all: allList,
@@ -181,7 +200,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
       income: incomeList,
       borrow: borrowList,
     };
-  }, [categories, transactions]);
+  }, [categories, incomeCategories, transactions]);
 
   // Accounts lookup map for fast source name retrieval
   const accountMap = useMemo(() => {
@@ -268,24 +287,40 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     return count;
   }, [dateFilter, selectedTypes, selectedCategories, selectedAccountId, searchQuery]);
 
-  // Filtered Transactions
-  const filteredTransactions = useMemo(() => {
+  // Filtered & Collapsed Transactions (collapses Bank+Card bill payment pairs into 1 row in All-Accounts view)
+  const filteredEntries = useMemo<CollapsedTransactionEntry[]>(() => {
     const today = new Date();
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(today.getDate() - 30);
     const thirtyDaysAgoStr = formatLocalDate(thirtyDaysAgo);
 
     const query = debouncedQuery.trim().toLowerCase();
+    const baseEntries: CollapsedTransactionEntry[] = selectedAccountId
+      ? transactions.map((transaction) => ({ transaction }))
+      : collapseCreditCardPaymentPairs(transactions, accounts);
 
-    return transactions.filter((tx) => {
-      // 1. Search Query (note, person_name, category, amount, source account)
+    return baseEntries.filter((entry) => {
+      const tx = entry.transaction;
+      const paired = entry.pairedTransaction;
+
+      // 1. Search Query (note, person_name, category, amount, source/target accounts)
       if (query) {
-        const noteMatch = (tx.note || '').toLowerCase().includes(query);
+        const pairInfo = paired
+          ? getCreditCardPaymentDisplayInfo(tx, paired, accounts)
+          : null;
+        const noteMatch =
+          (tx.note || '').toLowerCase().includes(query) ||
+          (paired?.note || '').toLowerCase().includes(query) ||
+          (pairInfo?.title || '').toLowerCase().includes(query) ||
+          (pairInfo?.routeLabel || '').toLowerCase().includes(query);
         const personMatch = ((tx as any).person_name || '').toLowerCase().includes(query);
         const catMatch = (tx.category || '').toLowerCase().includes(query);
         const amountMatch = String(tx.amount).includes(query);
         const accountMatch = (
-          (tx.account_id ? accountMap[tx.account_id] : '') ||
+          (tx.account_id ? accountMap[tx.account_id] : '') +
+          ' ' +
+          (paired?.account_id ? accountMap[paired.account_id] : '') +
+          ' ' +
           (tx.paid_by_friend ? `paid by ${tx.friend_name || 'friend'}` : '')
         ).toLowerCase().includes(query);
         if (!noteMatch && !personMatch && !catMatch && !amountMatch && !accountMatch) {
@@ -303,8 +338,9 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         if (customTo && tx.date > customTo) return false;
       }
 
-      // 3. Type filter
+      // 3. Type filter (Credit Card Payment is an internal debt transfer, not operating Income or Expense)
       if (selectedTypes.length > 0) {
+        if (isCreditCardPaymentTx(tx)) return false;
         if (!selectedTypes.includes(tx.type)) return false;
       }
 
@@ -322,6 +358,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     });
   }, [
     transactions,
+    accounts,
     debouncedQuery,
     dateFilter,
     selectedMonth,
@@ -333,23 +370,10 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     accountMap,
   ]);
 
-  // Real-time Financial Metrics for the filtered view
+  // Real-time Financial Metrics for the filtered view (excludes Credit Card Payment)
   const filteredStats = useMemo(() => {
-    let totalExpense = 0;
-    let totalIncome = 0;
-    let totalLent = 0;
-    let totalBorrowed = 0;
-
-    filteredTransactions.forEach((tx) => {
-      const amt = Number(tx.amount || 0);
-      if (tx.type === 'expense') totalExpense += amt;
-      else if (tx.type === 'income') totalIncome += amt;
-      else if (tx.type === 'borrow_given') totalLent += amt;
-      else if (tx.type === 'borrow_taken') totalBorrowed += amt;
-    });
-
-    return { totalExpense, totalIncome, totalLent, totalBorrowed };
-  }, [filteredTransactions]);
+    return computeCashflowTotals(filteredEntries.map((e) => e.transaction));
+  }, [filteredEntries]);
 
   const handleCustomDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
     if (Platform.OS === 'android') {
@@ -374,11 +398,12 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
 
     const groups: Record<
       string,
-      { date: string; title: string; totalExpense: number; totalIncome: number; data: Transaction[] }
+      { date: string; title: string; totalExpense: number; totalIncome: number; data: CollapsedTransactionEntry[] }
     > = {};
     const order: string[] = [];
 
-    filteredTransactions.forEach((tx) => {
+    filteredEntries.forEach((entry) => {
+      const tx = entry.transaction;
       const d = tx.date;
       if (!groups[d]) {
         order.push(d);
@@ -409,12 +434,14 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         };
       }
 
-      groups[d].data.push(tx);
+      groups[d].data.push(entry);
       const amt = Number(tx.amount || 0);
-      if (tx.type === 'expense') {
-        groups[d].totalExpense += amt;
-      } else if (tx.type === 'income') {
-        groups[d].totalIncome += amt;
+      if (!isCreditCardPaymentTx(tx)) {
+        if (tx.type === 'expense') {
+          groups[d].totalExpense += amt;
+        } else if (tx.type === 'income') {
+          groups[d].totalIncome += amt;
+        }
       }
     });
 
@@ -422,17 +449,21 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
       .sort((a, b) => b.localeCompare(a))
       .map((d) => ({
         ...groups[d],
-        data: [...groups[d].data].sort(compareTransactionsNewestFirst),
+        data: [...groups[d].data].sort((a, b) =>
+          compareTransactionsNewestFirst(a.transaction, b.transaction)
+        ),
       }));
-  }, [filteredTransactions]);
+  }, [filteredEntries]);
 
   // Render Transaction Item using redesigned TransactionRow (memoized)
   const renderItem = useCallback(
-    ({ item }: { item: Transaction }) => {
-      const sourceAccountName = item.account_id ? accountMap[item.account_id] : undefined;
+    ({ item }: { item: CollapsedTransactionEntry }) => {
+      const tx = item.transaction;
+      const sourceAccountName = tx.account_id ? accountMap[tx.account_id] : undefined;
       return (
         <TransactionRow
-          transaction={item}
+          transaction={tx}
+          pairedTransaction={item.pairedTransaction}
           accountName={sourceAccountName}
           showDate={false}
           showActions={false}
@@ -523,7 +554,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
       default:
         return {
           title: 'Filter Transactions',
-          subtitle: `${filteredTransactions.length} results matching`,
+          subtitle: `${filteredEntries.length} results matching`,
           hasActive: activeFiltersCount > 0,
           clear: resetFilters,
         };
@@ -538,7 +569,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     accountMap,
     selectedTypes,
     selectedCategories,
-    filteredTransactions.length,
+    filteredEntries.length,
     activeFiltersCount,
   ]);
 
@@ -560,7 +591,9 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         typeFilterLabel,
         categoriesFilterLabel: catLabel,
         searchQuery: searchQuery.trim() || undefined,
-        transactions: filteredTransactions,
+        transactions: filteredEntries.map((e) => e.transaction),
+        collapsedEntries: filteredEntries,
+        accounts,
         accountMap,
         method,
       });
@@ -578,7 +611,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
   const handleDownloadStatement = () => {
     Alert.alert(
       'Export Statement',
-      `Export ${filteredTransactions.length} filtered transaction${filteredTransactions.length === 1 ? '' : 's'} as PDF:`,
+      `Export ${filteredEntries.length} filtered transaction${filteredEntries.length === 1 ? '' : 's'} as PDF:`,
       [
         {
           text: 'Save as PDF (Direct)',
@@ -604,7 +637,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
           <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Transactions</Text>
           <View style={styles.recordBadge}>
             <Text style={[styles.recordBadgeText, { color: accent.hex }]}>
-              {filteredTransactions.length}
+              {filteredEntries.length}
             </Text>
           </View>
         </View>
@@ -919,7 +952,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         />
         <SectionList
           sections={groupedSections}
-          keyExtractor={(item) => item.id}
+          keyExtractor={(item) => item.transaction.id}
           renderItem={renderItem}
           renderSectionHeader={renderSectionHeader}
           stickySectionHeadersEnabled={false}
@@ -1400,7 +1433,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
                 style={[styles.applyFilterBtn, { backgroundColor: accent.hex }]}
               >
                 <Text style={styles.applyFilterBtnText}>
-                  Show {filteredTransactions.length} Transactions
+                  Show {filteredEntries.length} Transactions
                 </Text>
               </TactileButton>
             </View>

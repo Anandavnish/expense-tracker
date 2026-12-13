@@ -33,6 +33,8 @@ import {
   calculateCreditCardCycleDues,
   calculateAggregateCreditCycleDues,
   getMonthLockStatus,
+  getEffectiveAccountBalance,
+  getAccountCalibrationStatus,
 } from '../../store/financeStore';
 import { toPaise, fromPaise } from '../../utils/loans';
 import { useSettingsStore } from '../../store/settingsStore';
@@ -49,7 +51,12 @@ import {
   getCategoryToken,
   DYNAMIC_CATEGORY_PALETTE,
 } from '../../theme/tokens';
-import { getCategoryIcon, POPULAR_CATEGORY_TEMPLATES } from '../../utils/categoryIcons';
+import {
+  getCategoryIcon,
+  POPULAR_CATEGORY_TEMPLATES,
+  POPULAR_INCOME_TEMPLATES,
+} from '../../utils/categoryIcons';
+import { isCreditCardPaymentTx } from '../../utils/financeMath';
 import { TactileButton } from '../../components/TactileButton';
 import { InlineError } from '../../components/InlineError';
 import { YouTubeStyleDraggableList } from '../../components/YouTubeStyleDraggableList';
@@ -117,9 +124,12 @@ const CUSTOM_ICONS: (keyof typeof Ionicons.glyphMap)[] = [
   'briefcase-outline',
 ];
 
-export const getCategoryIconProps = (category: string): { name: keyof typeof Ionicons.glyphMap; color: string } => {
+export const getCategoryIconProps = (
+  category: string,
+  type: 'expense' | 'income' = 'expense'
+): { name: keyof typeof Ionicons.glyphMap; color: string } => {
   return {
-    name: getCategoryIcon(category, 'expense'),
+    name: getCategoryIcon(category, type),
     color: getCategoryToken(category).color,
   };
 };
@@ -168,6 +178,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     budgetSummaries,
     selectedMonth,
     categories,
+    incomeCategories,
     setSelectedMonth,
     fetchInitialData,
     createAccountOptimistic,
@@ -181,6 +192,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     removeCategory,
     reorderCategories,
     resetCategoriesToDefault,
+    addIncomeCategory,
+    updateIncomeCategory,
+    removeIncomeCategory,
+    reorderIncomeCategories,
+    resetIncomeCategoriesToDefault,
     inlineError,
     setInlineError,
     isMonthLocked,
@@ -360,6 +376,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
   // Manage Categories State
   const [categoriesManageVisible, setCategoriesManageVisible] = useState(false);
+  const [manageCategoryTab, setManageCategoryTab] = useState<'expense' | 'income'>('expense');
   const [editingCategory, setEditingCategory] = useState<string | null>(null);
   const [categoryInputValue, setCategoryInputValue] = useState('');
   const [showAddCategoryInput, setShowAddCategoryInput] = useState(false);
@@ -369,6 +386,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const [prevOpenCategoriesParam, setPrevOpenCategoriesParam] = useState(route?.params?.openManageCategories);
   if (route?.params?.openManageCategories && route.params.openManageCategories !== prevOpenCategoriesParam) {
     setPrevOpenCategoriesParam(route.params.openManageCategories);
+    setManageCategoryTab(route.params.openManageCategories === 'income' ? 'income' : 'expense');
     setCategoriesManageVisible(true);
   }
 
@@ -504,7 +522,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     (a) => a.type === 'bank' || a.type === 'cash'
   );
   const liquidTotal = liquidAccounts.reduce(
-    (sum, a) => sum + Number(a.current_balance || 0),
+    (sum, a) => sum + getEffectiveAccountBalance(a),
     0
   );
 
@@ -560,7 +578,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   );
   // Outstanding debt owed to credit cards (negative balance represents dues)
   const totalCreditDebt = creditAccounts.reduce(
-    (sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))),
+    (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
     0
   );
   // Available limit remaining after spend (fixed limit - debt)
@@ -791,6 +809,33 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     });
     return map;
   }, [categoryChartData]);
+
+  // Monthly income per category for Manage Categories ("Received this month", excludes CC repayments)
+  const incomeCategoryMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    const canonicalByLower: Record<string, string> = {};
+
+    incomeCategories
+      .filter((cat) => cat.trim().toLowerCase() !== 'credit card payment')
+      .forEach((cat) => {
+        const clean = cat.trim();
+        map[clean] = 0;
+        canonicalByLower[clean.toLowerCase()] = clean;
+      });
+
+    transactions.forEach((tx) => {
+      if (tx.type !== 'income' || isCreditCardPaymentTx(tx) || !tx.date.startsWith(selectedMonth)) {
+        return;
+      }
+      const amt = Number(tx.amount || 0);
+      if (amt <= 0) return;
+      const rawCat = (tx.category || 'Other').trim();
+      const key = canonicalByLower[rawCat.toLowerCase()] || rawCat;
+      map[key] = (map[key] || 0) + amt;
+    });
+
+    return map;
+  }, [incomeCategories, transactions, selectedMonth]);
 
   // Month transactions and distinct categories for gating & overview
   const monthTransactions = useMemo(() => {
@@ -1132,10 +1177,18 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     const trimmed = categoryInputValue.trim();
     if (!trimmed) return;
 
-    if (editingCategory) {
-      await updateCategory(editingCategory, trimmed);
+    if (manageCategoryTab === 'income') {
+      if (editingCategory) {
+        await updateIncomeCategory(editingCategory, trimmed);
+      } else {
+        addIncomeCategory(trimmed);
+      }
     } else {
-      addCategory(trimmed);
+      if (editingCategory) {
+        await updateCategory(editingCategory, trimmed);
+      } else {
+        addCategory(trimmed);
+      }
     }
 
     setCategoryInputValue('');
@@ -1159,7 +1212,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     if (categoryDeleteTarget) {
       const target = categoryDeleteTarget;
       setCategoryDeleteTarget(null);
-      await removeCategory(target);
+      if (manageCategoryTab === 'income') {
+        await removeIncomeCategory(target);
+      } else {
+        await removeCategory(target);
+      }
     }
   };
 
@@ -1250,11 +1307,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
           setIsAddingNewSource(false);
         }
       } else if (editingAccount) {
-        // Update metadata and recalibrated balance
+        // Metadata-only update (balance is managed via Balance Calibration on Account Details)
         const res = await updateAccountOptimistic(editingAccount.id, {
           name: finalName,
           type: editType,
-          current_balance: parsedBalance,
           credit_limit: parsedLimit,
           billing_cycle_day: parsedBillingDay,
           payment_due_day: parsedDueDay,
@@ -1903,6 +1959,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               .filter((a) => a.type !== 'credit_card')
               .map((acc) => {
                 const { title, subtitle } = getAccountDisplay(acc);
+                const effectiveBal =
+                  isPastMonth || isFutureMonth
+                    ? Number(acc.current_balance || 0)
+                    : getEffectiveAccountBalance(acc);
+                const calStatus =
+                  !isPastMonth && !isFutureMonth ? getAccountCalibrationStatus(acc) : null;
                 return (
                   <TouchableOpacity
                     key={acc.id}
@@ -1920,9 +1982,31 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                       <BankLogo account={acc} name={title} size={36} />
                       <View style={{ flexShrink: 1 }}>
                         <Text style={styles.sourceName} numberOfLines={1}>{title}</Text>
-                        {subtitle ? (
-                          <Text style={styles.sourceSub} numberOfLines={1}>{subtitle}</Text>
-                        ) : null}
+                        <View style={styles.sourceSubMetaRow}>
+                          {subtitle ? (
+                            <Text style={styles.sourceSub} numberOfLines={1}>{subtitle}</Text>
+                          ) : null}
+                          {calStatus?.hasUnloggedGap && (
+                            <View
+                              style={[
+                                styles.sourceCalibrationBadge,
+                                {
+                                  backgroundColor: colors.alertMuted,
+                                  borderColor: colors.alert + '66',
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.sourceCalibrationBadgeText,
+                                  { color: colors.alert },
+                                ]}
+                              >
+                                ₹{calStatus.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 0 })} to log
+                              </Text>
+                            </View>
+                          )}
+                        </View>
                       </View>
                     </View>
                     <View style={styles.sourceRightCol}>
@@ -1932,14 +2016,14 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                           TYPOGRAPHY.tabularText,
                           {
                             color:
-                              Number(acc.current_balance) >= 0
+                              effectiveBal >= 0
                                 ? colors.textPrimary
                                 : colors.alert,
                           },
                         ]}
                       >
                         ₹
-                        {Number(acc.current_balance).toLocaleString('en-IN', {
+                        {effectiveBal.toLocaleString('en-IN', {
                           minimumFractionDigits: 2,
                         })}
                       </Text>
@@ -1987,7 +2071,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
             ) : (
               creditAccounts.map((card) => {
                 const limit = Number(card.credit_limit || 0);
-                const spent = Math.abs(Math.min(0, Number(card.current_balance || 0)));
+                const effectiveCardBal =
+                  isPastMonth || isFutureMonth
+                    ? Number(card.current_balance || 0)
+                    : getEffectiveAccountBalance(card);
+                const calStatus =
+                  !isPastMonth && !isFutureMonth ? getAccountCalibrationStatus(card) : null;
+                const spent = Math.abs(Math.min(0, effectiveCardBal));
                 const available = Math.max(0, limit - spent);
                 const isOverspent = spent > limit;
                 const usedRatio = limit > 0 ? Math.min(spent / limit, 1) : 0;
@@ -2019,11 +2109,33 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                           <BankLogo account={card} name={title} size={36} />
                           <View style={{ flexShrink: 1 }}>
                             <Text style={styles.sourceName} numberOfLines={1}>{title}</Text>
-                            <Text style={styles.sourceSub} numberOfLines={1}>
-                              {isOverspent
-                                ? `Overspent: ₹${(spent - limit).toLocaleString('en-IN')}`
-                                : `Avail: ₹${available.toLocaleString('en-IN')}`}
-                            </Text>
+                            <View style={styles.sourceSubMetaRow}>
+                              <Text style={styles.sourceSub} numberOfLines={1}>
+                                {isOverspent
+                                  ? `Overspent: ₹${(spent - limit).toLocaleString('en-IN')}`
+                                  : `Avail: ₹${available.toLocaleString('en-IN')}`}
+                              </Text>
+                              {calStatus?.hasUnloggedGap && (
+                                <View
+                                  style={[
+                                    styles.sourceCalibrationBadge,
+                                    {
+                                      backgroundColor: colors.alertMuted,
+                                      borderColor: colors.alert + '66',
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.sourceCalibrationBadgeText,
+                                      { color: colors.alert },
+                                    ]}
+                                  >
+                                    ₹{calStatus.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 0 })} to log
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
                           </View>
                         </View>
                         <View style={styles.sourceRightCol}>
@@ -2204,7 +2316,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
             <EditButton
               size={26}
               iconSize={13}
-              onPress={() => setCategoriesManageVisible(true)}
+              onPress={() => {
+                setManageCategoryTab('expense');
+                setCategoriesManageVisible(true);
+              }}
             />
           </View>
 
@@ -2887,53 +3002,58 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   </>
                 )}
 
-                {editType === 'credit_card' ? (
-                  <>
-                    <Text style={styles.inputSectionLabel}>
-                      {isAddingNewSource ? 'STARTING OUTSTANDING DUE (₹)' : 'CURRENT OUTSTANDING DUE (₹)'}
-                    </Text>
-                    <TextInput
-                      value={editBalance}
-                      onChangeText={setEditBalance}
-                      onFocus={() => scrollToSourceInput('balance')}
-                      placeholder="0.00"
-                      keyboardType="decimal-pad"
-                      mode="outlined"
-                      outlineColor={colors.border}
-                      activeOutlineColor={accent.hex}
-                      textColor={colors.textPrimary}
-                      theme={{ colors: { background: colors.surfaceLight } }}
-                      style={styles.modalInput}
-                    />
+                {isAddingNewSource ? (
+                  editType === 'credit_card' ? (
+                    <>
+                      <Text style={styles.inputSectionLabel}>STARTING OUTSTANDING DUE (₹)</Text>
+                      <TextInput
+                        value={editBalance}
+                        onChangeText={setEditBalance}
+                        onFocus={() => scrollToSourceInput('balance')}
+                        placeholder="0.00"
+                        keyboardType="decimal-pad"
+                        mode="outlined"
+                        outlineColor={colors.border}
+                        activeOutlineColor={accent.hex}
+                        textColor={colors.textPrimary}
+                        theme={{ colors: { background: colors.surfaceLight } }}
+                        style={styles.modalInput}
+                      />
 
-                    <View style={styles.creditCalcBox}>
-                      <Text style={styles.creditCalcSub}>
-                        Limit: ₹{(parseFloat(editCreditLimit) || 0).toLocaleString('en-IN')}  •  Due: ₹{(parseFloat(editBalance) || 0).toLocaleString('en-IN')}
-                      </Text>
-                      <Text style={[styles.creditCalcMain, { color: accent.hex }]}>
-                        Available Credit: ₹{Math.max(0, (parseFloat(editCreditLimit) || 0) - (parseFloat(editBalance) || 0)).toLocaleString('en-IN')}
-                      </Text>
-                    </View>
-                  </>
+                      <View style={styles.creditCalcBox}>
+                        <Text style={styles.creditCalcSub}>
+                          Limit: ₹{(parseFloat(editCreditLimit) || 0).toLocaleString('en-IN')}  •  Due: ₹{(parseFloat(editBalance) || 0).toLocaleString('en-IN')}
+                        </Text>
+                        <Text style={[styles.creditCalcMain, { color: accent.hex }]}>
+                          Available Credit: ₹{Math.max(0, (parseFloat(editCreditLimit) || 0) - (parseFloat(editBalance) || 0)).toLocaleString('en-IN')}
+                        </Text>
+                      </View>
+                    </>
+                  ) : (
+                    <>
+                      <Text style={styles.inputSectionLabel}>STARTING BALANCE (₹)</Text>
+                      <TextInput
+                        value={editBalance}
+                        onChangeText={setEditBalance}
+                        onFocus={() => scrollToSourceInput('balance')}
+                        placeholder="0.00"
+                        keyboardType="decimal-pad"
+                        mode="outlined"
+                        outlineColor={colors.border}
+                        activeOutlineColor={accent.hex}
+                        textColor={colors.textPrimary}
+                        theme={{ colors: { background: colors.surfaceLight } }}
+                        style={styles.modalInput}
+                      />
+                    </>
+                  )
                 ) : (
-                  <>
-                    <Text style={styles.inputSectionLabel}>
-                      {isAddingNewSource ? 'STARTING BALANCE (₹)' : 'CURRENT BALANCE (₹)'}
+                  <View style={styles.editCalibrationHintBox}>
+                    <Ionicons name="analytics-outline" size={15} color={accent.hex} />
+                    <Text style={styles.editCalibrationHintText}>
+                      Balance is managed via Balance Calibration on the Account Details page so unlogged transactions stay tracked.
                     </Text>
-                    <TextInput
-                      value={editBalance}
-                      onChangeText={setEditBalance}
-                      onFocus={() => scrollToSourceInput('balance')}
-                      placeholder="0.00"
-                      keyboardType="decimal-pad"
-                      mode="outlined"
-                      outlineColor={colors.border}
-                      activeOutlineColor={accent.hex}
-                      textColor={colors.textPrimary}
-                      theme={{ colors: { background: colors.surfaceLight } }}
-                      style={styles.modalInput}
-                    />
-                  </>
+                  </View>
                 )}
               </ScrollView>
 
@@ -3001,6 +3121,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                     onDragEnd={() => setIsSourcesDragging(false)}
                     renderContent={(acc) => {
                       const { title } = getAccountDisplay(acc);
+                      const effectiveBal = getEffectiveAccountBalance(acc);
+                      const calStatus = getAccountCalibrationStatus(acc);
                       const creditDues =
                         acc.type === 'credit_card'
                           ? calculateCreditCardCycleDues(acc, transactions)
@@ -3019,6 +3141,26 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                               <Text style={styles.managerItemName} numberOfLines={1}>
                                 {title}
                               </Text>
+                              {calStatus.hasUnloggedGap && (
+                                <View
+                                  style={[
+                                    styles.sourceCalibrationBadge,
+                                    {
+                                      backgroundColor: colors.alertMuted,
+                                      borderColor: colors.alert + '66',
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.sourceCalibrationBadgeText,
+                                      { color: colors.alert },
+                                    ]}
+                                  >
+                                    ₹{calStatus.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 0 })} to log
+                                  </Text>
+                                </View>
+                              )}
                             </View>
                             {creditDues?.isSplitActive ? (
                               <>
@@ -3056,7 +3198,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                                       color:
                                         acc.type === 'credit_card'
                                           ? colors.warning
-                                          : Number(acc.current_balance) >= 0
+                                          : effectiveBal >= 0
                                           ? colors.textPrimary
                                           : colors.alert,
                                     },
@@ -3066,8 +3208,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                                   minimumFontScale={0.85}
                                 >
                                   {creditDues
-                                    ? `₹${(creditDues.totalDues > 0 ? creditDues.totalDues : Math.abs(Math.min(0, Number(acc.current_balance || 0)))).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`
-                                    : `₹${Number(acc.current_balance).toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
+                                    ? `₹${(creditDues.totalDues > 0 ? creditDues.totalDues : Math.abs(Math.min(0, effectiveBal))).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`
+                                    : `₹${effectiveBal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`}
                                 </Text>
                               </View>
                             )}
@@ -3192,7 +3334,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
             <View style={styles.managerHeaderCenter}>
               <Text style={styles.managerTitle}>Manage Categories</Text>
               <Text style={styles.managerSubtitle}>
-                {categories.length} categories • Hold = to drag & rearrange
+                {(manageCategoryTab === 'income' ? incomeCategories.length : categories.length)} {manageCategoryTab} categories • Hold = to drag & rearrange
               </Text>
             </View>
 
@@ -3201,15 +3343,19 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                 onPress={() => {
                   Haptics.selectionAsync().catch(() => {});
                   Alert.alert(
-                    'Reset Categories?',
-                    'This will restore the default master category list and original order.',
+                    `Reset ${manageCategoryTab === 'income' ? 'Income' : 'Expense'} Categories?`,
+                    `This will restore the default ${manageCategoryTab} category list and original order.`,
                     [
                       { text: 'Cancel', style: 'cancel' },
                       {
                         text: 'Reset',
                         style: 'destructive',
                         onPress: () => {
-                          resetCategoriesToDefault();
+                          if (manageCategoryTab === 'income') {
+                            resetIncomeCategoriesToDefault();
+                          } else {
+                            resetCategoriesToDefault();
+                          }
                         },
                       },
                     ]
@@ -3226,6 +3372,61 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
             )}
           </View>
 
+          {/* Expense / Income Segmented Switcher */}
+          <View
+            style={{
+              flexDirection: 'row',
+              marginHorizontal: SPACING.lg,
+              marginTop: SPACING.sm,
+              marginBottom: SPACING.xs,
+              padding: 4,
+              borderRadius: 10,
+              backgroundColor: colors.surfaceLight,
+              borderWidth: 1,
+              borderColor: colors.border,
+              gap: 4,
+            }}
+          >
+            {(
+              [
+                { key: 'expense' as const, label: `Expense (${categories.length})` },
+                { key: 'income' as const, label: `Income (${incomeCategories.length})` },
+              ] as const
+            ).map((tab) => {
+              const active = manageCategoryTab === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  onPress={() => {
+                    if (manageCategoryTab !== tab.key) {
+                      handleCancelCategoryInput();
+                      setManageCategoryTab(tab.key);
+                    }
+                  }}
+                  style={{
+                    flex: 1,
+                    paddingVertical: 8,
+                    borderRadius: 8,
+                    alignItems: 'center',
+                    backgroundColor: active ? colors.surface : 'transparent',
+                    borderWidth: active ? 1 : 0,
+                    borderColor: active ? accent.hex : 'transparent',
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 12.5,
+                      fontWeight: active ? '700' : '600',
+                      color: active ? accent.hex : colors.textSecondary,
+                    }}
+                  >
+                    {tab.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
           <View style={{ flex: 1 }}>
             <KeyboardAwareScrollView
               ref={categoryModalScrollRef}
@@ -3239,13 +3440,19 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               {showAddCategoryInput && (
                 <View style={styles.categoryInputCard}>
                   <Text style={styles.categoryInputCardTitle}>
-                    {editingCategory ? `EDIT CATEGORY: ${editingCategory.toUpperCase()}` : 'NEW CATEGORY'}
+                    {editingCategory
+                      ? `EDIT ${manageCategoryTab.toUpperCase()} CATEGORY: ${editingCategory.toUpperCase()}`
+                      : `NEW ${manageCategoryTab.toUpperCase()} CATEGORY`}
                   </Text>
                   <View style={styles.categoryInputRow}>
                     <TextInput
                       value={categoryInputValue}
                       onChangeText={setCategoryInputValue}
-                      placeholder="e.g. Books, Subscriptions"
+                      placeholder={
+                        manageCategoryTab === 'income'
+                          ? 'e.g. Pocket Money, Stipend, Bonus'
+                          : 'e.g. Books, Subscriptions'
+                      }
                       placeholderTextColor={colors.textMuted}
                       mode="outlined"
                       outlineColor={colors.border}
@@ -3264,8 +3471,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                       showsHorizontalScrollIndicator={false}
                       contentContainerStyle={styles.templatesRow}
                     >
-                      {POPULAR_CATEGORY_TEMPLATES.map((tmpl) => {
-                        const isAdded = categories.some((c) => c.toLowerCase() === tmpl.toLowerCase());
+                      {(manageCategoryTab === 'income'
+                        ? POPULAR_INCOME_TEMPLATES
+                        : POPULAR_CATEGORY_TEMPLATES
+                      ).map((tmpl) => {
+                        const activeList =
+                          manageCategoryTab === 'income' ? incomeCategories : categories;
+                        const isAdded = activeList.some((c) => c.toLowerCase() === tmpl.toLowerCase());
                         const isCurrent = categoryInputValue.trim().toLowerCase() === tmpl.toLowerCase();
                         return (
                           <TouchableOpacity
@@ -3281,7 +3493,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                             ]}
                           >
                             <Ionicons
-                              name={getCategoryIcon(tmpl)}
+                              name={getCategoryIcon(tmpl, manageCategoryTab)}
                               size={12}
                               color={isCurrent ? accent.hex : colors.textSecondary}
                               style={{ marginRight: 4 }}
@@ -3318,16 +3530,16 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                 </View>
               )}
 
-              {categories.length === 0 ? (
+              {(manageCategoryTab === 'income' ? incomeCategories : categories).length === 0 ? (
                 <View style={styles.emptySourcesContainer}>
                   <Ionicons name="pricetags-outline" size={48} color={colors.textMuted} />
                   <Text style={styles.emptySourcesText}>No categories found.</Text>
                 </View>
               ) : (
                 <YouTubeStyleDraggableList
-                  data={categories}
-                  keyExtractor={(cat) => cat}
-                  onReorder={reorderCategories}
+                  data={manageCategoryTab === 'income' ? incomeCategories : categories}
+                  keyExtractor={(cat) => `${manageCategoryTab}_${cat}`}
+                  onReorder={manageCategoryTab === 'income' ? reorderIncomeCategories : reorderCategories}
                   colors={colors}
                   accentColor={accent.hex}
                   itemHeight={64}
@@ -3335,8 +3547,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   onDragBegin={() => setIsCategoriesDragging(true)}
                   onDragEnd={() => setIsCategoriesDragging(false)}
                   renderContent={(cat) => {
-                    const spent = categorySpendingMap[cat] || 0;
-                    const catIcon = getCategoryIconProps(cat);
+                    const amt =
+                      manageCategoryTab === 'income'
+                        ? incomeCategoryMap[cat] || 0
+                        : categorySpendingMap[cat] || 0;
+                    const catIcon = getCategoryIconProps(cat, manageCategoryTab);
 
                     return (
                       <TouchableOpacity
@@ -3353,16 +3568,25 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                             {cat}
                           </Text>
                           <View style={styles.managerItemMetaRow}>
-                            <Text style={styles.managerItemType}>Spent this month</Text>
+                            <Text style={styles.managerItemType}>
+                              {manageCategoryTab === 'income' ? 'Received this month' : 'Spent this month'}
+                            </Text>
                             <Text style={styles.managerItemBullet}>•</Text>
                             <Text
                               style={[
                                 styles.managerItemBalance,
                                 TYPOGRAPHY.tabularText,
-                                { color: spent > 0 ? accent.hex : colors.textMuted },
+                                {
+                                  color:
+                                    amt > 0
+                                      ? manageCategoryTab === 'income'
+                                        ? colors.income
+                                        : accent.hex
+                                      : colors.textMuted,
+                                },
                               ]}
                             >
-                              ₹{spent.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                              ₹{amt.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
                             </Text>
                           </View>
                         </View>
@@ -3429,7 +3653,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
             <Text style={styles.modalTitle}>Delete Category?</Text>
 
             <Text style={styles.deleteModalExplanation}>
-              Are you sure you want to remove <Text style={{ fontWeight: '700', color: colors.textPrimary }}>"{categoryDeleteTarget}"</Text>? All transactions in active months will be moved to "{categories.find((c) => c.toLowerCase() === 'others') || 'Other'}" without deleting any transaction history. Past locked months remain preserved.
+              Are you sure you want to remove <Text style={{ fontWeight: '700', color: colors.textPrimary }}>"{categoryDeleteTarget}"</Text>? All {manageCategoryTab} transactions in active months will be moved to "{(manageCategoryTab === 'income' ? incomeCategories : categories).find((c) => c.toLowerCase() === 'others') || 'Other'}" without deleting any transaction history. Past locked months remain preserved.
             </Text>
 
             <View style={styles.deleteModalActionList}>
@@ -5259,6 +5483,40 @@ function getStyles(colors: ThemeColors) {
     color: colors.warning,
     fontSize: 10,
     fontWeight: '700',
+  },
+  sourceSubMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 1,
+  },
+  sourceCalibrationBadge: {
+    borderWidth: 1,
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  sourceCalibrationBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  editCalibrationHintBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.surfaceLight,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 10,
+    padding: SPACING.md,
+    marginTop: SPACING.sm,
+  },
+  editCalibrationHintText: {
+    color: colors.textSecondary,
+    fontSize: 12,
+    lineHeight: 17,
+    flex: 1,
   },
 });
 }

@@ -15,18 +15,6 @@ import { getCategoryIconSpec } from '../utils/categoryIcons';
 import { getErrorMessage } from '../utils/errors';
 import type { TransactionType } from '@shared/types/database';
 
-const INCOME_CATEGORIES = [
-  'Salary',
-  'Freelance',
-  'Investments',
-  'Allowance',
-  'Gift',
-  'Refund',
-  'Cashback',
-  'Credit Card Payment',
-  'Other',
-];
-
 const CREDIT_CARD_INCOME_CATEGORIES = [
   'Credit Card Payment',
   'Cashback',
@@ -52,7 +40,17 @@ const AddTransactionDialog: React.FC<{
   defaultAccountId?: string;
   onClose: () => void;
 }> = ({ user, defaultAccountId, onClose }) => {
-  const { accounts, categories, selectedMonth, addTransactionOptimistic, addCategory, createLoan } = useFinanceStore();
+  const {
+    accounts,
+    categories,
+    incomeCategories,
+    selectedMonth,
+    addTransactionOptimistic,
+    payCreditCardBill,
+    addCategory,
+    addIncomeCategory,
+    createLoan,
+  } = useFinanceStore();
   const { geminiApiKey, hasGeminiApiKey } = useSettingsStore();
   const { rules, recordManualRule } = useMerchantRulesStore();
 
@@ -81,6 +79,8 @@ const AddTransactionDialog: React.FC<{
   const [friendName, setFriendName] = useState('');
   const [smsText, setSmsText] = useState('');
   const [parsingStatus, setParsingStatus] = useState<string | null>(null);
+  const [billFromAccountId, setBillFromAccountId] = useState('');
+  const [billToCardId, setBillToCardId] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -99,15 +99,26 @@ const AddTransactionDialog: React.FC<{
     () => accounts.find((a) => a.id === activeAccountId),
     [accounts, activeAccountId]
   );
+  const liquidAccounts = useMemo(
+    () => accounts.filter((a) => a.type !== 'credit_card'),
+    [accounts]
+  );
+  const creditCardAccounts = useMemo(
+    () => accounts.filter((a) => a.type === 'credit_card'),
+    [accounts]
+  );
+  const isCardBillPaymentMode =
+    (customCategory.trim() || category) === 'Credit Card Payment' &&
+    (type === 'income' || type === 'expense');
 
   const availableCategories = useMemo(() => {
     if (type === 'income') {
       return activeAccount?.type === 'credit_card'
         ? CREDIT_CARD_INCOME_CATEGORIES
-        : INCOME_CATEGORIES;
+        : incomeCategories;
     }
     return categories;
-  }, [type, activeAccount?.type, categories]);
+  }, [type, activeAccount?.type, categories, incomeCategories]);
 
   const handleParseSms = () => {
     if (!smsText.trim()) return;
@@ -165,13 +176,47 @@ const AddTransactionDialog: React.FC<{
     }
 
     const finalCategory = customCategory.trim() || category || 'Other';
-    if (type === 'expense' && customCategory.trim()) addCategory(customCategory.trim());
+    if (finalCategory.toLowerCase() !== 'credit card payment' && customCategory.trim()) {
+      if (type === 'expense') addCategory(customCategory.trim());
+      else if (type === 'income') addIncomeCategory(customCategory.trim());
+    }
 
     setSubmitting(true);
     setError(null);
 
     try {
-      if (type === 'borrow_given' || type === 'borrow_taken') {
+      if (isCardBillPaymentMode) {
+        const isCardAcc = activeAccount?.type === 'credit_card';
+        const resolvedFromId = isCardAcc
+          ? billFromAccountId || (liquidAccounts.length === 1 ? liquidAccounts[0].id : '')
+          : activeAccountId;
+        const resolvedCardId = isCardAcc
+          ? activeAccountId
+          : billToCardId || (creditCardAccounts.length === 1 ? creditCardAccounts[0].id : '');
+        if (!resolvedFromId) {
+          setError('Please select the paying Bank/Cash account.');
+          setSubmitting(false);
+          return;
+        }
+        if (!resolvedCardId) {
+          setError('Please select the Credit Card being paid.');
+          setSubmitting(false);
+          return;
+        }
+        const res = await payCreditCardBill(
+          resolvedCardId,
+          resolvedFromId,
+          numAmount,
+          user.id,
+          date,
+          note.trim() || undefined
+        );
+        if (!res.success) {
+          setError(res.error || 'Failed to save credit card bill payment');
+          setSubmitting(false);
+          return;
+        }
+      } else if (type === 'borrow_given' || type === 'borrow_taken') {
         const res = await createLoan({
           person_name: friendName.trim() || note.trim() || 'Friend',
           type: type === 'borrow_given' ? 'lent' : 'borrowed',
@@ -298,8 +343,8 @@ const AddTransactionDialog: React.FC<{
                     const incList =
                       activeAccount?.type === 'credit_card'
                         ? CREDIT_CARD_INCOME_CATEGORIES
-                        : INCOME_CATEGORIES;
-                    if (!incList.includes(category)) setCategory(incList[0]);
+                        : incomeCategories;
+                    if (!incList.includes(category)) setCategory(incList[0] || 'Pocket Money');
                   } else if (t.id === 'expense' && !categories.includes(category)) {
                     setCategory(categories[0] || 'Food');
                   }
@@ -429,9 +474,47 @@ const AddTransactionDialog: React.FC<{
                 type="text"
                 value={customCategory}
                 onChange={(e) => setCustomCategory(e.target.value)}
-                placeholder="Or type a custom category..."
+                placeholder={
+                  type === 'income'
+                    ? 'Or add custom income category (e.g. Pocket Money)...'
+                    : 'Or type a custom category...'
+                }
                 className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-xs outline-none focus:border-[var(--accent)]"
               />
+              {isCardBillPaymentMode && (
+                <div className="mt-2.5 p-3 rounded-xl bg-[var(--surface-elevated)] border border-[var(--border)] space-y-2">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                    {activeAccount?.type === 'credit_card'
+                      ? 'Pay Card Bill From (Bank / Cash)'
+                      : 'Credit Card Being Paid'}
+                  </label>
+                  <select
+                    value={
+                      activeAccount?.type === 'credit_card'
+                        ? billFromAccountId || (liquidAccounts.length === 1 ? liquidAccounts[0].id : '')
+                        : billToCardId || (creditCardAccounts.length === 1 ? creditCardAccounts[0].id : '')
+                    }
+                    onChange={(e) =>
+                      activeAccount?.type === 'credit_card'
+                        ? setBillFromAccountId(e.target.value)
+                        : setBillToCardId(e.target.value)
+                    }
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--bg)] border border-[var(--border)] text-xs outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="">Select account...</option>
+                    {(activeAccount?.type === 'credit_card' ? liquidAccounts : creditCardAccounts).map(
+                      (acc) => (
+                        <option key={acc.id} value={acc.id}>
+                          {getAccountDisplay(acc).title}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Saved as a single balanced card bill transfer — updates both balances without counting as Income or Spent.
+                  </p>
+                </div>
+              )}
             </div>
           ) : null}
 

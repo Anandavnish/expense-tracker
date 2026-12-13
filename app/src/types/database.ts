@@ -18,6 +18,8 @@ export interface Account {
   payment_due_day?: number | null;
   current_statement_billed_due?: number | null;
   current_statement_date?: string | null;
+  calibrated_balance?: number | null;
+  calibrated_at?: string | null;
   custom_icon?: string | null;
   custom_color?: string | null;
   display_order?: number;
@@ -105,6 +107,8 @@ export interface Budget {
 export interface UserPreferences {
   categories?: string[];
   deleted_categories?: string[];
+  income_categories?: string[];
+  deleted_income_categories?: string[];
   account_order?: string[];
   account_meta?: Record<
     string,
@@ -117,6 +121,8 @@ export interface UserPreferences {
       payment_due_day?: number | null;
       current_statement_billed_due?: number | null;
       current_statement_date?: string | null;
+      calibrated_balance?: number | null;
+      calibrated_at?: string | null;
     }
   >;
   theme_mode?: 'dark' | 'light' | 'system';

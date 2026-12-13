@@ -6,7 +6,13 @@ import { useOfflineQueueStore, isNetworkError } from './offlineQueueStore';
 import { useSettingsStore } from './settingsStore';
 import { useMerchantRulesStore } from './merchantRulesStore';
 import { formatLocalDate, calculateOutstanding } from '@shared/utils/loans';
-import { getCreditCardCycleDates, getCurrentMonthString } from '@shared/utils/financeMath';
+import {
+  getCreditCardCycleDates,
+  getCurrentMonthString,
+  DEFAULT_INCOME_CATEGORIES_LIST,
+  mergeIncomeCategoriesWithDefaults,
+  findPairedCreditCardPayment,
+} from '@shared/utils/financeMath';
 import { sortTransactionsNewestFirst } from '@shared/utils/transactionSort';
 import {
   insertAccountSafe,
@@ -52,6 +58,8 @@ export const DEFAULT_STUDENT_CATEGORIES = [
 const getCacheKey = (uid: string) => `@web_finance_cache_${uid}_v2`;
 const getCategoriesKey = (uid: string) => `@web_finance_categories_${uid}_v2`;
 const getDeletedCategoriesKey = (uid: string) => `@web_finance_deleted_categories_${uid}_v2`;
+const getIncomeCategoriesKey = (uid: string) => `@web_finance_income_categories_${uid}_v1`;
+const getDeletedIncomeCategoriesKey = (uid: string) => `@web_finance_deleted_income_categories_${uid}_v1`;
 const getLegacyCategoriesKey = (uid: string) => `@web_finance_categories_${uid}_v1`;
 const getLegacyDeletedCategoriesKey = (uid: string) => `@web_finance_deleted_categories_${uid}_v1`;
 const getAccountOrderKey = (uid: string) => `@web_finance_account_order_${uid}_v1`;
@@ -313,6 +321,7 @@ export interface FinanceState {
   budgetSummaries: BudgetSummary[];
   monthlySnapshots: MonthlySnapshot[];
   categories: string[];
+  incomeCategories: string[];
   aiOverviews: Record<string, SyncedAiOverviewEntry>;
   unlockedMonths: Record<string, number>;
   isInitialLoading: boolean;
@@ -340,6 +349,13 @@ export interface FinanceState {
   removeCategory: (category: string) => Promise<{ success: boolean; error?: string }>;
   reorderCategories: (categories: string[]) => void;
   resetCategoriesToDefault: () => void;
+
+  // Income Categories
+  addIncomeCategory: (category: string) => void;
+  updateIncomeCategory: (oldCategory: string, newCategory: string) => Promise<{ success: boolean; error?: string }>;
+  removeIncomeCategory: (category: string) => Promise<{ success: boolean; error?: string }>;
+  reorderIncomeCategories: (categories: string[]) => void;
+  resetIncomeCategoriesToDefault: () => void;
 
   // AI Overviews
   saveAiOverview: (month: string, text: string, generatedAt: string) => Promise<void>;
@@ -375,6 +391,19 @@ export interface FinanceState {
     userId: string,
     date?: string,
     note?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  updateCreditCardPaymentPair: (params: {
+    bankTxId: string;
+    cardTxId: string;
+    fromAccountId: string;
+    creditCardId: string;
+    amount: number;
+    date: string;
+    note?: string | null;
+  }) => Promise<{ success: boolean; error?: string }>;
+  deleteCreditCardPaymentPair: (
+    bankTxId: string,
+    cardTxId: string
   ) => Promise<{ success: boolean; error?: string }>;
 
   // Budgets
@@ -484,6 +513,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   budgetSummaries: [],
   monthlySnapshots: [],
   categories: DEFAULT_STUDENT_CATEGORIES,
+  incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
   aiOverviews: {},
   unlockedMonths: {},
   isInitialLoading: true,
@@ -547,6 +577,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const savedCats: string[] | null = rawCats ? JSON.parse(rawCats) : null;
       const delCats: string[] = rawDelCats ? JSON.parse(rawDelCats) : [];
       const cats = mergeCategoriesClean(savedCats, [], [], delCats);
+      const rawIncCats = localStorage.getItem(getIncomeCategoriesKey(userId));
+      const rawDelIncCats = localStorage.getItem(getDeletedIncomeCategoriesKey(userId));
+      const savedIncCats: string[] | null = rawIncCats ? JSON.parse(rawIncCats) : null;
+      const delIncCats: string[] = rawDelIncCats ? JSON.parse(rawDelIncCats) : [];
+      const incCats = mergeIncomeCategoriesWithDefaults(savedIncCats, delIncCats);
       const rawAi = localStorage.getItem(getAiOverviewKey(userId));
       const aiOverviews: Record<string, SyncedAiOverviewEntry> = rawAi ? JSON.parse(rawAi) : {};
       const rawCache = localStorage.getItem(getCacheKey(userId));
@@ -575,11 +610,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           budgetSummaries: computeBudgetSummaries(budgets, transactions, month),
           monthlySnapshots: Array.isArray(parsed.monthlySnapshots) ? parsed.monthlySnapshots : [],
           categories: cats,
+          incomeCategories: incCats,
           aiOverviews,
           isInitialLoading: false,
         });
       } else {
-        set({ categories: cats, aiOverviews, isInitialLoading: false });
+        set({ categories: cats, incomeCategories: incCats, aiOverviews, isInitialLoading: false });
       }
     } catch {
       set({ isInitialLoading: false });
@@ -704,6 +740,34 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       localStorage.setItem(getCategoriesKey(userId), JSON.stringify(nextCats));
       localStorage.setItem(getDeletedCategoriesKey(userId), JSON.stringify(deletedCats));
 
+      let savedIncCats: string[] | null = null;
+      if (profilePrefs?.income_categories && Array.isArray(profilePrefs.income_categories) && profilePrefs.income_categories.length > 0) {
+        savedIncCats = profilePrefs.income_categories;
+      } else {
+        try {
+          const raw = localStorage.getItem(getIncomeCategoriesKey(userId));
+          if (raw) savedIncCats = JSON.parse(raw);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      let deletedIncCats: string[] = [];
+      if (profilePrefs?.deleted_income_categories && Array.isArray(profilePrefs.deleted_income_categories)) {
+        deletedIncCats = profilePrefs.deleted_income_categories;
+      } else {
+        try {
+          const raw = localStorage.getItem(getDeletedIncomeCategoriesKey(userId));
+          if (raw) deletedIncCats = JSON.parse(raw);
+        } catch {
+          /* ignore */
+        }
+      }
+
+      const nextIncCats = mergeIncomeCategoriesWithDefaults(savedIncCats, deletedIncCats);
+      localStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(nextIncCats));
+      localStorage.setItem(getDeletedIncomeCategoriesKey(userId), JSON.stringify(deletedIncCats));
+
       const mergedAiOverviews = { ...get().aiOverviews, ...(remoteAiOverviews || {}) };
       try {
         localStorage.setItem(getAiOverviewKey(userId), JSON.stringify(mergedAiOverviews));
@@ -723,6 +787,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         loanPayments,
         monthlySnapshots,
         categories: nextCats,
+        incomeCategories: nextIncCats,
         aiOverviews: mergedAiOverviews,
         isInitialLoading: false,
         lastSyncedAt: new Date().toISOString(),
@@ -941,6 +1006,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             set({ categories: nextCats });
             localStorage.setItem(getCategoriesKey(userId), JSON.stringify(nextCats));
           }
+          if (Array.isArray(prefs.deleted_income_categories)) {
+            localStorage.setItem(getDeletedIncomeCategoriesKey(userId), JSON.stringify(prefs.deleted_income_categories));
+          }
+          if (Array.isArray(prefs.income_categories) && prefs.income_categories.length > 0) {
+            let deletedIncCats: string[] = Array.isArray(prefs.deleted_income_categories) ? prefs.deleted_income_categories : [];
+            if (!Array.isArray(prefs.deleted_income_categories)) {
+              try {
+                const raw = localStorage.getItem(getDeletedIncomeCategoriesKey(userId));
+                if (raw) deletedIncCats = JSON.parse(raw);
+              } catch {
+                /* ignore */
+              }
+            }
+            const nextIncCats = mergeIncomeCategoriesWithDefaults(prefs.income_categories, deletedIncCats);
+            set({ incomeCategories: nextIncCats });
+            localStorage.setItem(getIncomeCategoriesKey(userId), JSON.stringify(nextIncCats));
+          }
           if (Array.isArray(prefs.account_order)) {
             const order = prefs.account_order;
             localStorage.setItem(getAccountOrderKey(userId), JSON.stringify(order));
@@ -1059,6 +1141,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       budgets: [],
       budgetSummaries: [],
       monthlySnapshots: [],
+      categories: DEFAULT_STUDENT_CATEGORIES,
+      incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
       aiOverviews: {},
       isInitialLoading: false,
       inlineError: null,
@@ -1140,7 +1224,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     // Only update transactions & budgets in unlocked/current/future months (NEVER alter old/locked months!)
     const txsToUpdate: Transaction[] = [];
     const nextTx = get().transactions.map((tx) => {
-      if (tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
+      if (tx.type === 'expense' && tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
         const txMonth = (tx.date || '').slice(0, 7);
         if (!get().isMonthLocked(txMonth)) {
           txsToUpdate.push(tx);
@@ -1212,7 +1296,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     // Only reassign transactions & budgets in unlocked/current/future months (NEVER reflect changes onto old/locked months!)
     const txsToUpdate: Transaction[] = [];
     const nextTx = get().transactions.map((tx) => {
-      if (tx.category && tx.category.trim().toLowerCase() === clean.toLowerCase()) {
+      if (tx.type === 'expense' && tx.category && tx.category.trim().toLowerCase() === clean.toLowerCase()) {
         const txMonth = (tx.date || '').slice(0, 7);
         if (!get().isMonthLocked(txMonth)) {
           txsToUpdate.push(tx);
@@ -1282,6 +1366,149 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       localStorage.removeItem(getCategoriesKey(uid));
       localStorage.removeItem(getDeletedCategoriesKey(uid));
       patchProfilePreferencesSafe(supabase, uid, { categories: defaults, deleted_categories: [] }).catch(() => {});
+    }
+  },
+
+  addIncomeCategory: (cat) => {
+    const clean = cat.trim();
+    if (!clean || clean.toLowerCase() === 'credit card payment') return;
+    const uid = get().currentUserId;
+    if (get().incomeCategories.some((c) => c.toLowerCase() === clean.toLowerCase())) return;
+    const next = [...get().incomeCategories, clean];
+    set({ incomeCategories: next });
+    if (uid) {
+      localStorage.setItem(getIncomeCategoriesKey(uid), JSON.stringify(next));
+      try {
+        const delRaw = localStorage.getItem(getDeletedIncomeCategoriesKey(uid));
+        const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+        const filteredDel = delList.filter((d) => d.toLowerCase() !== clean.toLowerCase());
+        localStorage.setItem(getDeletedIncomeCategoriesKey(uid), JSON.stringify(filteredDel));
+        patchProfilePreferencesSafe(supabase, uid, {
+          income_categories: next,
+          deleted_income_categories: filteredDel,
+        }).catch(() => {});
+      } catch {
+        /* ignore */
+      }
+    }
+  },
+
+  updateIncomeCategory: async (oldCategory, newCategory) => {
+    const trimmed = newCategory.trim();
+    if (!trimmed || trimmed.toLowerCase() === oldCategory.toLowerCase()) return { success: true };
+    if (trimmed.toLowerCase() === 'credit card payment') {
+      return { success: false, error: 'Credit Card Payment is a reserved transfer category' };
+    }
+    const uid = get().currentUserId;
+    const nextCats = get().incomeCategories.map((c) =>
+      c.toLowerCase() === oldCategory.toLowerCase() ? trimmed : c
+    );
+    const txsToUpdate: Transaction[] = [];
+    const nextTx = get().transactions.map((tx) => {
+      if (tx.type === 'income' && tx.category && tx.category.trim().toLowerCase() === oldCategory.toLowerCase()) {
+        const txMonth = (tx.date || '').slice(0, 7);
+        if (!get().isMonthLocked(txMonth)) {
+          txsToUpdate.push(tx);
+          return { ...tx, category: trimmed };
+        }
+      }
+      return tx;
+    });
+    set({ incomeCategories: nextCats, transactions: nextTx });
+    persistCache(get());
+    if (uid) {
+      localStorage.setItem(getIncomeCategoriesKey(uid), JSON.stringify(nextCats));
+      try {
+        const delRaw = localStorage.getItem(getDeletedIncomeCategoriesKey(uid));
+        const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+        const filteredDel = delList.filter((c) => c.toLowerCase() !== trimmed.toLowerCase());
+        localStorage.setItem(getDeletedIncomeCategoriesKey(uid), JSON.stringify(filteredDel));
+        patchProfilePreferencesSafe(supabase, uid, {
+          income_categories: nextCats,
+          deleted_income_categories: filteredDel,
+        }).catch(() => {});
+      } catch {
+        patchProfilePreferencesSafe(supabase, uid, { income_categories: nextCats }).catch(() => {});
+      }
+      try {
+        if (txsToUpdate.length > 0) {
+          await supabase.from('transactions').update({ category: trimmed }).in('id', txsToUpdate.map((t) => t.id));
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    return { success: true };
+  },
+
+  removeIncomeCategory: async (cat) => {
+    const clean = cat.trim();
+    if (!clean || clean.toLowerCase() === 'other' || clean.toLowerCase() === 'others') {
+      return { success: false, error: 'Fallback category cannot be deleted' };
+    }
+    const uid = get().currentUserId;
+    const fallbackCat =
+      get().incomeCategories.find((c) => c.toLowerCase() === 'others' || c.toLowerCase() === 'other') || 'Other';
+    const nextCats = get().incomeCategories.filter((c) => c.toLowerCase() !== clean.toLowerCase());
+    if (!nextCats.some((c) => c.toLowerCase() === fallbackCat.toLowerCase())) {
+      nextCats.push(fallbackCat);
+    }
+    const txsToUpdate: Transaction[] = [];
+    const nextTx = get().transactions.map((tx) => {
+      if (tx.type === 'income' && tx.category && tx.category.trim().toLowerCase() === clean.toLowerCase()) {
+        const txMonth = (tx.date || '').slice(0, 7);
+        if (!get().isMonthLocked(txMonth)) {
+          txsToUpdate.push(tx);
+          return { ...tx, category: fallbackCat };
+        }
+      }
+      return tx;
+    });
+    set({ incomeCategories: nextCats, transactions: nextTx });
+    persistCache(get());
+    if (uid) {
+      localStorage.setItem(getIncomeCategoriesKey(uid), JSON.stringify(nextCats));
+      try {
+        const delRaw = localStorage.getItem(getDeletedIncomeCategoriesKey(uid));
+        const delList: string[] = delRaw ? JSON.parse(delRaw) : [];
+        if (!delList.some((d) => d.toLowerCase() === clean.toLowerCase())) {
+          delList.push(clean.toLowerCase());
+        }
+        localStorage.setItem(getDeletedIncomeCategoriesKey(uid), JSON.stringify(delList));
+        patchProfilePreferencesSafe(supabase, uid, {
+          income_categories: nextCats,
+          deleted_income_categories: delList,
+        }).catch(() => {});
+        if (txsToUpdate.length > 0) {
+          await supabase.from('transactions').update({ category: fallbackCat }).in('id', txsToUpdate.map((t) => t.id));
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    return { success: true };
+  },
+
+  reorderIncomeCategories: (incomeCategories) => {
+    set({ incomeCategories });
+    const uid = get().currentUserId;
+    if (uid) {
+      localStorage.setItem(getIncomeCategoriesKey(uid), JSON.stringify(incomeCategories));
+      patchProfilePreferencesSafe(supabase, uid, { income_categories: incomeCategories }).catch(() => {});
+    }
+  },
+
+  resetIncomeCategoriesToDefault: () => {
+    const defaults = [...DEFAULT_INCOME_CATEGORIES_LIST];
+    set({ incomeCategories: defaults });
+    const uid = get().currentUserId;
+    if (uid) {
+      localStorage.removeItem(getIncomeCategoriesKey(uid));
+      localStorage.removeItem(getDeletedIncomeCategoriesKey(uid));
+      patchProfilePreferencesSafe(supabase, uid, {
+        income_categories: defaults,
+        deleted_income_categories: [],
+      }).catch(() => {});
     }
   },
 
@@ -1529,6 +1756,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const prevAccounts = [...get().accounts];
     const targetTx = prevTransactions.find((t) => t.id === transactionId);
     if (!targetTx) return { success: false, error: 'Transaction not found' };
+
+    const pairedSibling = findPairedCreditCardPayment(targetTx, prevTransactions, prevAccounts);
+    if (pairedSibling) {
+      const bankTx = targetTx.type === 'expense' ? targetTx : pairedSibling;
+      const cardTx = targetTx.type === 'income' ? targetTx : pairedSibling;
+      return get().deleteCreditCardPaymentPair(bankTx.id, cardTx.id);
+    }
 
     const txMonth = (targetTx.date || '').slice(0, 7);
     if (txMonth && get().isMonthLocked(txMonth)) {
@@ -1961,6 +2195,201 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
       const errMsg = getErrorMessage(err, 'Failed to pay credit card bill');
       set({ accounts: prevAccounts, transactions: prevTransactions, inlineError: errMsg });
+      return { success: false, error: errMsg };
+    }
+  },
+
+  updateCreditCardPaymentPair: async ({
+    bankTxId,
+    cardTxId,
+    fromAccountId,
+    creditCardId,
+    amount,
+    date,
+    note,
+  }) => {
+    const prevTransactions = [...get().transactions];
+    const prevAccounts = [...get().accounts];
+    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
+    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
+    if (!bankTx || !cardTx) return { success: false, error: 'Linked credit card payment entries not found' };
+
+    const numAmount = Number(amount);
+    if (isNaN(numAmount) || numAmount <= 0) return { success: false, error: 'Please enter a valid payment amount' };
+
+    for (const m of [(bankTx.date || '').slice(0, 7), (cardTx.date || '').slice(0, 7), (date || '').slice(0, 7)]) {
+      if (m && get().isMonthLocked(m)) {
+        const lockStatus = getMonthLockStatus(m);
+        return {
+          success: false,
+          error: lockStatus.isFullyClosed
+            ? `Month ${m} is permanently closed. Historical transactions cannot be edited.`
+            : `Month ${m} is locked. Unlock it before editing transactions in this period.`,
+        };
+      }
+    }
+
+    const src = prevAccounts.find((a) => a.id === fromAccountId);
+    const card = prevAccounts.find((a) => a.id === creditCardId);
+    if (!src || !card) return { success: false, error: 'Source or Credit Card account not found' };
+
+    const cleanNote = note?.trim() || null;
+    const bankNote = cleanNote || `Bill payment to ${card.name}`;
+    const cardNote = cleanNote || `Bill payment from ${src.name}`;
+
+    const updatedAccounts = prevAccounts.map((acc) => {
+      let balance = Number(acc.current_balance || 0);
+      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
+      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      if (acc.id === fromAccountId) balance -= numAmount;
+      if (acc.id === creditCardId) balance += numAmount;
+      return { ...acc, current_balance: balance };
+    });
+
+    const nextTransactions = sortTransactionsNewestFirst(
+      prevTransactions.map((t) => {
+        if (t.id === bankTxId) return { ...t, account_id: fromAccountId, amount: numAmount, date, note: bankNote };
+        if (t.id === cardTxId) return { ...t, account_id: creditCardId, amount: numAmount, date, note: cardNote };
+        return t;
+      })
+    );
+
+    set({ accounts: updatedAccounts, transactions: nextTransactions, inlineError: null });
+    persistCache(get());
+
+    const bankUpdates = { account_id: fromAccountId, amount: numAmount, date, note: bankNote };
+    const cardUpdates = { account_id: creditCardId, amount: numAmount, date, note: cardNote };
+
+    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
+      useOfflineQueueStore.getState().enqueue({
+        userId: bankTx.user_id,
+        entity: 'transaction',
+        action: 'update',
+        targetId: bankTxId,
+        payload: bankUpdates as Record<string, unknown>,
+      });
+      useOfflineQueueStore.getState().enqueue({
+        userId: cardTx.user_id,
+        entity: 'transaction',
+        action: 'update',
+        targetId: cardTxId,
+        payload: cardUpdates as Record<string, unknown>,
+      });
+      set({ syncStatus: 'pending_sync' });
+      return { success: true };
+    }
+
+    try {
+      const [r1, r2] = await Promise.all([
+        updateTransactionSafe(supabase, bankTxId, bankUpdates),
+        updateTransactionSafe(supabase, cardTxId, cardUpdates),
+      ]);
+      if (r1.error) throw r1.error;
+      if (r2.error) throw r2.error;
+      await get().fetchInitialData(bankTx.user_id);
+      return { success: true };
+    } catch (err: unknown) {
+      if (isNetworkError(err)) {
+        useOfflineQueueStore.getState().enqueue({
+          userId: bankTx.user_id,
+          entity: 'transaction',
+          action: 'update',
+          targetId: bankTxId,
+          payload: bankUpdates as Record<string, unknown>,
+        });
+        useOfflineQueueStore.getState().enqueue({
+          userId: cardTx.user_id,
+          entity: 'transaction',
+          action: 'update',
+          targetId: cardTxId,
+          payload: cardUpdates as Record<string, unknown>,
+        });
+        set({ syncStatus: 'pending_sync' });
+        return { success: true };
+      }
+      const errMsg = getErrorMessage(err, 'Failed to update credit card payment');
+      set({ accounts: prevAccounts, transactions: prevTransactions, inlineError: errMsg });
+      persistCache(get());
+      return { success: false, error: errMsg };
+    }
+  },
+
+  deleteCreditCardPaymentPair: async (bankTxId, cardTxId) => {
+    const prevTransactions = [...get().transactions];
+    const prevAccounts = [...get().accounts];
+    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
+    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
+    if (!bankTx || !cardTx) return { success: false, error: 'Linked credit card payment entries not found' };
+
+    for (const tx of [bankTx, cardTx]) {
+      const m = (tx.date || '').slice(0, 7);
+      if (m && get().isMonthLocked(m)) {
+        const lockStatus = getMonthLockStatus(m);
+        return {
+          success: false,
+          error: lockStatus.isFullyClosed
+            ? `Month ${m} is permanently closed. Historical transactions cannot be deleted.`
+            : `Month ${m} is locked. Unlock it before deleting transactions.`,
+        };
+      }
+    }
+
+    const updatedAccounts = prevAccounts.map((acc) => {
+      let balance = Number(acc.current_balance || 0);
+      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
+      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      return { ...acc, current_balance: balance };
+    });
+
+    const nextTransactions = prevTransactions.filter((t) => t.id !== bankTxId && t.id !== cardTxId);
+    set({ transactions: nextTransactions, accounts: updatedAccounts, inlineError: null });
+    persistCache(get());
+
+    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
+      useOfflineQueueStore.getState().enqueue({
+        userId: bankTx.user_id,
+        entity: 'transaction',
+        action: 'delete',
+        targetId: bankTxId,
+        payload: {},
+      });
+      useOfflineQueueStore.getState().enqueue({
+        userId: cardTx.user_id,
+        entity: 'transaction',
+        action: 'delete',
+        targetId: cardTxId,
+        payload: {},
+      });
+      set({ syncStatus: 'pending_sync' });
+      return { success: true };
+    }
+
+    try {
+      const { error } = await supabase.from('transactions').delete().in('id', [bankTxId, cardTxId]);
+      if (error) throw error;
+      return { success: true };
+    } catch (err: unknown) {
+      if (isNetworkError(err)) {
+        useOfflineQueueStore.getState().enqueue({
+          userId: bankTx.user_id,
+          entity: 'transaction',
+          action: 'delete',
+          targetId: bankTxId,
+          payload: {},
+        });
+        useOfflineQueueStore.getState().enqueue({
+          userId: cardTx.user_id,
+          entity: 'transaction',
+          action: 'delete',
+          targetId: cardTxId,
+          payload: {},
+        });
+        set({ syncStatus: 'pending_sync' });
+        return { success: true };
+      }
+      const errMsg = getErrorMessage(err, 'Failed to delete credit card payment');
+      set({ accounts: prevAccounts, transactions: prevTransactions, inlineError: errMsg });
+      persistCache(get());
       return { success: false, error: errMsg };
     }
   },

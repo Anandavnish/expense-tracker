@@ -13,10 +13,12 @@ export const getCategoryIcon = (
   const lower = (category || '').toLowerCase();
 
   if (type === 'income') {
+    if (lower.includes('pocket') || lower.includes('allowance')) return 'wallet-outline';
     if (lower.includes('salary')) return 'cash-outline';
     if (lower.includes('freelance')) return 'briefcase-outline';
-    if (lower.includes('invest')) return 'trending-up-outline';
-    if (lower.includes('gift')) return 'gift-outline';
+    if (lower.includes('stipend') || lower.includes('scholar')) return 'school-outline';
+    if (lower.includes('invest') || lower.includes('dividend')) return 'trending-up-outline';
+    if (lower.includes('gift') || lower.includes('bonus')) return 'gift-outline';
     if (lower.includes('refund') || lower.includes('cashback')) return 'refresh-outline';
     if (lower.includes('card')) return 'card-outline';
     return 'arrow-down-circle-outline';
@@ -111,17 +113,28 @@ export const getCategoryColor = (
 };
 
 export const DEFAULT_INCOME_CATEGORIES = [
+  'Pocket Money',
   'Salary',
   'Freelance',
   'Investments',
-  'Allowance',
   'Gift',
   'Refund',
   'Cashback',
-  'Credit Card Payment',
   'Reward Redemption',
   'Other',
 ];
+
+export const POPULAR_INCOME_TEMPLATES = [
+  'Pocket Money',
+  'Allowance',
+  'Stipend',
+  'Scholarship',
+  'Bonus',
+  'Dividend',
+  'Side Hustle',
+  'Rental Income',
+  'Part-time',
+] as const;
 
 export const DEFAULT_BORROW_CATEGORIES = [
   'Personal Loan',
