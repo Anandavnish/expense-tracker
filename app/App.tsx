@@ -8,12 +8,18 @@ import { useMaterial3Theme } from '@pchmn/expo-material3-theme';
 import { RootNavigator } from './src/navigation/RootNavigator';
 import { getPaperTheme } from './src/theme/theme';
 import { useSettingsStore } from './src/store/settingsStore';
+import { initWidgetAutoSync } from './src/services/widgetSync';
 
 export default function App() {
   const { effectiveTheme, colors, setMaterial3Theme } = useSettingsStore();
   const { theme: material3Theme } = useMaterial3Theme({
     fallbackSourceColor: '#6366F1',
   });
+
+  useEffect(() => {
+    const cleanupWidgets = initWidgetAutoSync();
+    return cleanupWidgets;
+  }, []);
 
   useEffect(() => {
     if (material3Theme) {

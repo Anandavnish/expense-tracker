@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Samsung One UI Frosted Day Glass (~72% crisp translucent light) -->
+  <color name="widget_card_bg">#B8FFFFFF</color>
+  <color name="widget_card_stroke">#2E0F172A</color>
+  <color name="widget_divider">#1F0F172A</color>
+  <color name="widget_pill_bg">#180F172A</color>
+  <color name="widget_pill_stroke">#220F172A</color>
+  <color name="widget_track_bg">#240F172A</color>
+
+  <!-- Crisp High-Contrast Day Typography -->
+  <color name="widget_text_primary">#0F172A</color>
+  <color name="widget_text_secondary">#334155</color>
+  <color name="widget_text_muted">#475569</color>
+
+  <!-- Locked Semantic Financial Tokens + Default Accent -->
+  <color name="widget_accent_default">#6366F1</color>
+  <color name="widget_income">#059669</color>
+  <color name="widget_expense">#E11D48</color>
+  <color name="widget_warning">#D97706</color>
+  <color name="widget_alert_bg">#26E11D48</color>
+  <color name="widget_alert_stroke">#66E11D48</color>
+</resources>

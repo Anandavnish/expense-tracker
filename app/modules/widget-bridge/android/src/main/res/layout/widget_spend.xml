@@ -1,0 +1,369 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools"
+  android:id="@android:id/background"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent">
+
+  <ImageView
+    android:id="@+id/widget_bg_image"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:src="@drawable/widget_card_bg"
+    android:scaleType="fitXY"
+    android:contentDescription="@null" />
+
+  <LinearLayout
+    android:id="@+id/card_content_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="14dp">
+
+    <!-- Header matching Screen time layout -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:orientation="horizontal"
+      android:gravity="center_vertical">
+
+      <TextView
+        android:id="@+id/card_title_label"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:text="Monthly spend"
+        android:textColor="@color/widget_text_muted"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:ellipsize="end" />
+
+      <LinearLayout
+        android:id="@+id/card_quick_add_btn"
+        android:layout_width="26dp"
+        android:layout_height="26dp"
+        android:background="@drawable/widget_pill_bg"
+        android:gravity="center">
+
+        <ImageView
+          android:id="@+id/card_quick_add_icon"
+          android:layout_width="14dp"
+          android:layout_height="14dp"
+          android:src="@drawable/ic_widget_add"
+          android:tint="@color/widget_accent_default"
+          android:contentDescription="Add transaction"
+          tools:ignore="UseAppTint" />
+      </LinearLayout>
+    </LinearLayout>
+
+    <!-- Hero Spend Figure -->
+    <TextView
+      android:id="@+id/card_hero_val"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="1dp"
+      android:text="₹8,000"
+      android:textColor="@color/widget_text_primary"
+      android:textSize="26sp"
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:fontFeatureSettings="tnum"
+      android:autoSizeTextType="uniform"
+      android:autoSizeMinTextSize="18sp"
+      android:autoSizeMaxTextSize="28sp"
+      android:autoSizeStepGranularity="1sp"
+      tools:targetApi="o" />
+
+    <!-- Horizontal Body (2x2, 3x2, 4x2, 3x3, 4x3): Legend + Auto-Scaling Donut -->
+    <LinearLayout
+      android:id="@+id/spend_body_horizontal"
+      android:layout_width="match_parent"
+      android:layout_height="0dp"
+      android:layout_weight="1"
+      android:layout_marginTop="4dp"
+      android:orientation="horizontal"
+      android:gravity="center_vertical">
+
+      <!-- Left: Colored Pill + Category Name Legend -->
+      <LinearLayout
+        android:id="@+id/spend_legend_container"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="0.92"
+        android:orientation="vertical"
+        android:paddingEnd="8dp">
+
+        <LinearLayout
+          android:id="@+id/spend_cat_row_1"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical"
+          android:layout_marginBottom="4dp">
+
+          <ImageView
+            android:id="@+id/spend_cat_pill_1"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#3B82F6"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_cat_name_1"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Other"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <LinearLayout
+          android:id="@+id/spend_cat_row_2"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical"
+          android:layout_marginBottom="4dp">
+
+          <ImageView
+            android:id="@+id/spend_cat_pill_2"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#22D3EE"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_cat_name_2"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Food"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <LinearLayout
+          android:id="@+id/spend_cat_row_3"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical">
+
+          <ImageView
+            android:id="@+id/spend_cat_pill_3"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#10B981"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_cat_name_3"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Groceries"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="12.5sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <TextView
+          android:id="@+id/spend_empty_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="No expenses yet"
+          android:textColor="@color/widget_text_secondary"
+          android:textSize="12sp"
+          android:textStyle="bold"
+          android:visibility="gone" />
+      </LinearLayout>
+
+      <!-- Right: Anti-aliased Canvas Donut Chart (scales to available bounds) -->
+      <ImageView
+        android:id="@+id/spend_donut_image"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_weight="1.08"
+        android:scaleType="fitCenter"
+        android:contentDescription="Spending breakdown chart" />
+    </LinearLayout>
+
+    <!-- Vertical Body (2x3, 2x4 tall narrow): Large Donut Above + Legend Below -->
+    <LinearLayout
+      android:id="@+id/spend_body_vertical"
+      android:layout_width="match_parent"
+      android:layout_height="0dp"
+      android:layout_weight="1"
+      android:layout_marginTop="6dp"
+      android:orientation="vertical"
+      android:visibility="gone">
+
+      <ImageView
+        android:id="@+id/spend_tall_donut_image"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:layout_marginBottom="8dp"
+        android:scaleType="fitCenter"
+        android:contentDescription="Spending breakdown chart" />
+
+      <LinearLayout
+        android:id="@+id/spend_tall_legend_container"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <LinearLayout
+          android:id="@+id/spend_tall_cat_row_1"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical"
+          android:layout_marginBottom="4dp">
+
+          <ImageView
+            android:id="@+id/spend_tall_cat_pill_1"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#3B82F6"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_tall_cat_name_1"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Other"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <LinearLayout
+          android:id="@+id/spend_tall_cat_row_2"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical"
+          android:layout_marginBottom="4dp">
+
+          <ImageView
+            android:id="@+id/spend_tall_cat_pill_2"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#22D3EE"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_tall_cat_name_2"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Food"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <LinearLayout
+          android:id="@+id/spend_tall_cat_row_3"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:orientation="horizontal"
+          android:gravity="center_vertical">
+
+          <ImageView
+            android:id="@+id/spend_tall_cat_pill_3"
+            android:layout_width="4dp"
+            android:layout_height="12dp"
+            android:src="@drawable/widget_cat_pill"
+            android:tint="#10B981"
+            android:scaleType="fitXY"
+            android:contentDescription="@null"
+            tools:ignore="UseAppTint" />
+
+          <TextView
+            android:id="@+id/spend_tall_cat_name_3"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:text="Groceries"
+            android:textColor="@color/widget_text_primary"
+            android:textSize="13sp"
+            android:textStyle="bold"
+            android:maxLines="1"
+            android:ellipsize="end" />
+        </LinearLayout>
+
+        <TextView
+          android:id="@+id/spend_tall_empty_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="No expenses yet"
+          android:textColor="@color/widget_text_secondary"
+          android:textSize="12sp"
+          android:textStyle="bold"
+          android:visibility="gone" />
+      </LinearLayout>
+    </LinearLayout>
+  </LinearLayout>
+
+  <LinearLayout
+    android:id="@+id/card_signed_out_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center"
+    android:padding="14dp"
+    android:visibility="gone">
+
+    <TextView
+      android:id="@+id/card_signed_out_title"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:text="Monthly spend"
+      android:textColor="@color/widget_text_muted"
+      android:textSize="12sp"
+      android:textStyle="bold" />
+
+    <TextView
+      android:id="@+id/card_signed_out_subtitle"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="4dp"
+      android:text="Open app to sync"
+      android:textColor="@color/widget_text_primary"
+      android:textSize="13.5sp"
+      android:textStyle="bold"
+      android:gravity="center" />
+  </LinearLayout>
+</FrameLayout>

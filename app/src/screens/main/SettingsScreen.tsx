@@ -15,6 +15,7 @@ import {
   Switch,
   Image,
 } from 'react-native';
+import { LinearGradient } from 'expo-linear-gradient';
 import * as Clipboard from 'expo-clipboard';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -48,6 +49,13 @@ import {
 } from '../../services/versionService';
 import { getCachedWebAppUrl, resolveWebAppUrl } from '../../services/appLinks';
 import { UpdatePromptModal } from '../../components/UpdatePromptModal';
+import { buildWidgetSnapshotPayload } from '../../utils/widgetSnapshot';
+import { syncWidgetsNow } from '../../services/widgetSync';
+import {
+  isPinWidgetSupported,
+  requestPinWidget,
+  type WidgetKind,
+} from '../../../modules/widget-bridge';
 
 interface SettingsScreenProps {
   navigation: any;
@@ -79,9 +87,71 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
     return (metadata?.avatar_url || metadata?.picture || null) as string | null;
   }, [user, isGuest]);
 
-  const { transactions, accounts, categories } = useFinanceStore();
+  const {
+    transactions,
+    accounts,
+    categories,
+    loans,
+    loanPayments,
+    budgetSummaries,
+    selectedMonth,
+  } = useFinanceStore();
   const { keyboardHeight, isKeyboardVisible } = useKeyboard();
   const byokScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+
+  // Home Screen Widget Preview & Pin Modal State
+  const [widgetsModalVisible, setWidgetsModalVisible] = useState(false);
+  const [widgetPreviewTheme, setWidgetPreviewTheme] = useState<'dark' | 'light'>(effectiveTheme);
+  const [pinSupported, setPinSupported] = useState(false);
+  const [pinningKind, setPinningKind] = useState<WidgetKind | null>(null);
+
+  const widgetPreviewData = useMemo(() => {
+    return buildWidgetSnapshotPayload({
+      isSignedIn: Boolean(user || isGuest),
+      accounts,
+      transactions,
+      loans,
+      loanPayments,
+      budgetSummaries,
+      selectedMonth,
+      accentHex: colors.primary,
+    });
+  }, [
+    user,
+    isGuest,
+    accounts,
+    transactions,
+    loans,
+    loanPayments,
+    budgetSummaries,
+    selectedMonth,
+    colors.primary,
+  ]);
+
+  const handleOpenWidgetsModal = async () => {
+    setWidgetPreviewTheme(effectiveTheme);
+    setWidgetsModalVisible(true);
+    syncWidgetsNow(true).catch(() => {});
+    const supported = await isPinWidgetSupported();
+    setPinSupported(supported);
+  };
+
+  const handlePinWidget = async (kind: WidgetKind) => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {});
+    setPinningKind(kind);
+    try {
+      await syncWidgetsNow(true);
+      const ok = await requestPinWidget(kind);
+      if (!ok) {
+        Alert.alert(
+          'Add via Home Screen Picker',
+          'Touch and hold an empty area on your Samsung One UI home screen, tap Widgets, and choose "Expense Tracker".'
+        );
+      }
+    } finally {
+      setPinningKind(null);
+    }
+  };
 
   // Gemini BYOK Modal & Key State
   const [byokModalVisible, setByokModalVisible] = useState(false);
@@ -838,6 +908,31 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
 
           <View style={[styles.divider, { backgroundColor: colors.border }]} />
 
+          {/* Samsung One UI Home Screen Widgets */}
+          <TouchableOpacity
+            onPress={handleOpenWidgetsModal}
+            style={styles.placeholderRow}
+            activeOpacity={0.7}
+          >
+            <View style={styles.placeholderTextCol}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <Text style={[styles.placeholderTitle, { color: colors.textPrimary }]}>
+                  Home Screen Widgets
+                </Text>
+                <Ionicons name="apps-outline" size={14} color={colors.primary} />
+              </View>
+              <Text style={[styles.placeholderSub, { color: colors.textMuted }]}>
+                5 One UI Day/Night cards • 4×2 &amp; 2×2
+              </Text>
+            </View>
+            <View style={[styles.actionBadge, { backgroundColor: colors.primaryContainer, borderColor: colors.primary }]}>
+              <Text style={[styles.actionBadgeText, { color: colors.primary }]}>WIDGETS</Text>
+              <Ionicons name="chevron-forward" size={12} color={colors.primary} style={{ marginLeft: 2 }} />
+            </View>
+          </TouchableOpacity>
+
+          <View style={[styles.divider, { backgroundColor: colors.border }]} />
+
           {/* App Updates & Version Check */}
           <TouchableOpacity
             onPress={handleCheckForUpdates}
@@ -1558,6 +1653,369 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
           </View>
         </View>
       </Modal>
+
+      {/* Samsung One UI Home Screen Widgets Preview & Pin Modal */}
+      <Modal
+        visible={widgetsModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setWidgetsModalVisible(false)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border, maxHeight: '88%' }]}>
+            <View style={[styles.modalHeaderRow, { borderBottomColor: colors.border }]}>
+              <View style={{ flex: 1, paddingRight: 8 }}>
+                <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>Home Screen Widgets</Text>
+                <Text style={[styles.modalSubtitle, { color: colors.textMuted }]}>
+                  Samsung One UI translucent glass • Auto Day/Night
+                </Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setWidgetsModalVisible(false)}
+                style={[styles.modalCloseBtn, { backgroundColor: colors.surfaceVariant }]}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Ionicons name="close" size={18} color={colors.textPrimary} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ padding: SPACING.lg, gap: SPACING.md }}>
+              {/* Day / Night Preview Switch */}
+              <View style={[styles.segmentedRow, { marginTop: 0 }]}>
+                {(['light', 'dark'] as const).map((modeOption) => {
+                  const active = widgetPreviewTheme === modeOption;
+                  return (
+                    <TouchableOpacity
+                      key={modeOption}
+                      onPress={() => setWidgetPreviewTheme(modeOption)}
+                      style={[
+                        styles.segmentBtn,
+                        {
+                          backgroundColor: active ? colors.primaryContainer : colors.surfaceVariant,
+                          borderColor: active ? colors.primary : colors.border,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segmentBtnText,
+                          { color: active ? colors.primary : colors.textSecondary },
+                          active && { fontWeight: '700' },
+                        ]}
+                      >
+                        {modeOption === 'light' ? 'Day Glass' : 'Night Glass'}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {(() => {
+                const isNightPreview = widgetPreviewTheme === 'dark';
+                const cardBg = isNightPreview ? 'rgba(18, 20, 28, 0.54)' : 'rgba(255, 255, 255, 0.72)';
+                const cardStroke = isNightPreview ? 'rgba(255, 255, 255, 0.20)' : 'rgba(15, 23, 42, 0.18)';
+                const pillBg = isNightPreview ? 'rgba(255, 255, 255, 0.14)' : 'rgba(15, 23, 42, 0.09)';
+                const txtPrimary = isNightPreview ? '#FFFFFF' : '#0F172A';
+                const txtMuted = isNightPreview ? '#B0BAC9' : '#475569';
+                const txtSecondary = isNightPreview ? '#E2E8F0' : '#334155';
+                const incomeClr = isNightPreview ? '#10B981' : '#059669';
+                const expenseClr = isNightPreview ? '#F43F5E' : '#E11D48';
+                const warningClr = isNightPreview ? '#F59E0B' : '#D97706';
+                const gradientColors = isNightPreview
+                  ? (['#26293B', '#181A24', '#312E48'] as const)
+                  : (['#DBEAFE', '#E0E7FF', '#FCE7F3'] as const);
+                const budgetBarColor =
+                  widgetPreviewData.budgetStatus === 'over'
+                    ? expenseClr
+                    : widgetPreviewData.budgetStatus === 'warning'
+                    ? warningClr
+                    : colors.primary;
+
+                const singleCards: {
+                  kind: WidgetKind;
+                  title: string;
+                  eyebrow: string;
+                  hero: string;
+                  heroColor: string;
+                  sub: string;
+                  subColor: string;
+                  isBudget?: boolean;
+                  isSpend?: boolean;
+                }[] = [
+                  {
+                    kind: 'cash',
+                    title: 'Add Cash & Bank',
+                    eyebrow: 'CASH & BANK',
+                    hero: widgetPreviewData.liquidText,
+                    heroColor: txtPrimary,
+                    sub: widgetPreviewData.liquidSubtitleText,
+                    subColor: widgetPreviewData.hasUnloggedGap ? expenseClr : txtSecondary,
+                  },
+                  {
+                    kind: 'net_worth_card',
+                    title: 'Add Net Worth',
+                    eyebrow: 'NET WORTH',
+                    hero: widgetPreviewData.netWorthText,
+                    heroColor: txtPrimary,
+                    sub: widgetPreviewData.netWorthTrendBadgeText,
+                    subColor:
+                      widgetPreviewData.netWorthDeltaDir === 'up'
+                        ? incomeClr
+                        : widgetPreviewData.netWorthDeltaDir === 'down'
+                        ? expenseClr
+                        : txtSecondary,
+                  },
+                  {
+                    kind: 'spend',
+                    title: 'Add Month Spend',
+                    eyebrow: 'MONTH SPEND',
+                    hero: widgetPreviewData.monthSpendText,
+                    heroColor: txtPrimary,
+                    sub: widgetPreviewData.monthSpendSubtitleText,
+                    subColor: txtSecondary,
+                    isSpend: true,
+                  },
+                  {
+                    kind: 'budget',
+                    title: 'Add Monthly Budget',
+                    eyebrow: 'BUDGET',
+                    hero: widgetPreviewData.budgetPrimaryValueText,
+                    heroColor: widgetPreviewData.budgetStatus === 'over' ? expenseClr : txtPrimary,
+                    sub: widgetPreviewData.budgetProgressLabelText,
+                    subColor: txtSecondary,
+                    isBudget: true,
+                  },
+                ];
+
+                return (
+                  <>
+                    {/* 1. Dashboard Ditto Card: Total Net Worth (4x2) */}
+                    <View style={{ gap: 8 }}>
+                      <Text style={[styles.widgetPreviewLabel, { color: colors.textSecondary }]}>
+                        1. TOTAL NET WORTH (4×2 DASHBOARD DITTO)
+                      </Text>
+                      <LinearGradient colors={gradientColors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.widgetWallpaperFrame}>
+                        <View style={[styles.widgetGlassCard, { backgroundColor: cardBg, borderColor: cardStroke }]}>
+                          <View style={styles.widgetTopRow}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                              <Text style={{ color: txtMuted, fontSize: 10.5, fontWeight: '700' }}>
+                                Total Net Worth
+                              </Text>
+                              <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke }]}>
+                                <Text style={{ color: txtSecondary, fontSize: 9, fontWeight: '700' }}>
+                                  {widgetPreviewData.monthLabel}
+                                </Text>
+                              </View>
+                            </View>
+                            <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke }]}>
+                              <Text style={{ color: colors.primary, fontSize: 10, fontWeight: '800' }}>+ Log</Text>
+                            </View>
+                          </View>
+
+                          <View style={{ flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
+                            <Text style={{ color: txtPrimary, fontSize: 22, fontWeight: '800' }}>
+                              {widgetPreviewData.netWorthText}
+                            </Text>
+                            {widgetPreviewData.netWorthDeltaText ? (
+                              <Text
+                                style={{
+                                  fontSize: 10,
+                                  fontWeight: '700',
+                                  color:
+                                    widgetPreviewData.netWorthDeltaDir === 'up'
+                                      ? incomeClr
+                                      : widgetPreviewData.netWorthDeltaDir === 'down'
+                                      ? expenseClr
+                                      : txtMuted,
+                                }}
+                              >
+                                {widgetPreviewData.netWorthDeltaText}
+                              </Text>
+                            ) : null}
+                          </View>
+
+                          {widgetPreviewData.hasAvailCredit || widgetPreviewData.hasUnloggedGap ? (
+                            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 5 }}>
+                              {widgetPreviewData.hasAvailCredit ? (
+                                <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke }]}>
+                                  <Text style={{ color: txtSecondary, fontSize: 9, fontWeight: '700' }}>
+                                    {widgetPreviewData.availCreditText}
+                                  </Text>
+                                </View>
+                              ) : null}
+                              {widgetPreviewData.hasUnloggedGap ? (
+                                <View style={[styles.widgetAlertChip, { borderColor: expenseClr + '88', marginTop: 0 }]}>
+                                  <Text style={{ color: expenseClr, fontSize: 9, fontWeight: '800' }}>
+                                    {widgetPreviewData.unloggedGapText}
+                                  </Text>
+                                </View>
+                              ) : null}
+                            </View>
+                          ) : null}
+
+                          <View style={{ height: 1, backgroundColor: cardStroke, marginVertical: 8 }} />
+
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 4 }}>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ color: txtMuted, fontSize: 8.5, fontWeight: '700' }}>CASH & BANK</Text>
+                              <Text style={{ color: txtPrimary, fontSize: 11, fontWeight: '700', marginTop: 2 }} numberOfLines={1}>
+                                {widgetPreviewData.liquidText}
+                              </Text>
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ color: txtMuted, fontSize: 8.5, fontWeight: '700' }}>LENT</Text>
+                              <Text style={{ color: widgetPreviewData.hasLent ? incomeClr : txtSecondary, fontSize: 11, fontWeight: '700', marginTop: 2 }} numberOfLines={1}>
+                                {widgetPreviewData.lentText}
+                              </Text>
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ color: txtMuted, fontSize: 8.5, fontWeight: '700' }}>BORROWED</Text>
+                              <Text style={{ color: widgetPreviewData.hasBorrowed ? warningClr : txtSecondary, fontSize: 11, fontWeight: '700', marginTop: 2 }} numberOfLines={1}>
+                                {widgetPreviewData.borrowedText}
+                              </Text>
+                            </View>
+                            <View style={{ flex: 1 }}>
+                              <Text style={{ color: txtMuted, fontSize: 8.5, fontWeight: '700' }}>CARD DUES</Text>
+                              <Text style={{ color: widgetPreviewData.hasCardDues ? warningClr : txtSecondary, fontSize: 11, fontWeight: '700', marginTop: 2 }} numberOfLines={1}>
+                                {widgetPreviewData.cardDuesText}
+                              </Text>
+                            </View>
+                          </View>
+                        </View>
+                      </LinearGradient>
+
+                      <TactileButton
+                        onPress={() => handlePinWidget('net_worth')}
+                        disabled={pinningKind !== null}
+                        style={[styles.widgetPinBtn, { backgroundColor: colors.primary }]}
+                      >
+                        <Ionicons name="add-circle-outline" size={16} color={colors.onPrimary} />
+                        <Text style={[styles.widgetPinBtnText, { color: colors.onPrimary }]}>
+                          {pinningKind === 'net_worth'
+                            ? 'Opening Launcher...'
+                            : Platform.OS === 'android' && pinSupported
+                            ? 'Add Total Net Worth (4×2)'
+                            : 'How to Add Total Net Worth'}
+                        </Text>
+                      </TactileButton>
+                    </View>
+
+                    {/* 2-5. Four Standalone 2x2 Cards */}
+                    <View style={{ gap: 8, marginTop: 6 }}>
+                      <Text style={[styles.widgetPreviewLabel, { color: colors.textSecondary }]}>
+                        2–5. STANDALONE 2×2 CARDS (ONE CARD PER METRIC)
+                      </Text>
+
+                      <LinearGradient colors={gradientColors} start={{ x: 0, y: 0 }} end={{ x: 1, y: 1 }} style={styles.widgetWallpaperFrame}>
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10 }}>
+                          {singleCards.map((cardItem) => (
+                            <View key={cardItem.kind} style={{ width: '48%', gap: 6 }}>
+                              <View
+                                style={[
+                                  styles.widgetGlassCard,
+                                  {
+                                    backgroundColor: cardBg,
+                                    borderColor: cardStroke,
+                                    padding: 11,
+                                    minHeight: 108,
+                                    justifyContent: 'space-between',
+                                  },
+                                ]}
+                              >
+                                <View style={styles.widgetTopRow}>
+                                  <Text style={{ color: txtMuted, fontSize: 8.5, fontWeight: '800', letterSpacing: 0.5 }}>
+                                    {cardItem.eyebrow}
+                                  </Text>
+                                  {cardItem.isBudget ? (
+                                    <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke, paddingHorizontal: 5, paddingVertical: 1 }]}>
+                                      <Text style={{ color: budgetBarColor, fontSize: 8.5, fontWeight: '800' }}>
+                                        {widgetPreviewData.budgetPercentLabel}
+                                      </Text>
+                                    </View>
+                                  ) : (
+                                    <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke, paddingHorizontal: 5, paddingVertical: 1 }]}>
+                                      <Text style={{ color: colors.primary, fontSize: 9.5, fontWeight: '800' }}>+</Text>
+                                    </View>
+                                  )}
+                                </View>
+
+                                <View style={{ marginTop: 8 }}>
+                                  <Text style={{ color: cardItem.heroColor, fontSize: 17, fontWeight: '800' }} numberOfLines={1} adjustsFontSizeToFit>
+                                    {cardItem.hero}
+                                  </Text>
+                                  {cardItem.isBudget ? (
+                                    <View style={{ height: 4, borderRadius: 99, backgroundColor: cardStroke, marginTop: 5, overflow: 'hidden' }}>
+                                      <View style={{ height: '100%', width: `${widgetPreviewData.budgetPct}%`, backgroundColor: budgetBarColor }} />
+                                    </View>
+                                  ) : null}
+                                  {cardItem.isSpend && widgetPreviewData.spendTopCategories.length > 0 ? (
+                                    <View style={{ marginTop: 6, gap: 3 }}>
+                                      {widgetPreviewData.spendChartSlices.length > 0 ? (
+                                        <View style={{ height: 4, borderRadius: 99, overflow: 'hidden', flexDirection: 'row', gap: 1.5, marginBottom: 2 }}>
+                                          {widgetPreviewData.spendChartSlices.map((slice) => (
+                                            <View
+                                              key={slice.name}
+                                              style={{
+                                                flex: Math.max(slice.pct, 6),
+                                                height: '100%',
+                                                backgroundColor: slice.colorHex,
+                                              }}
+                                            />
+                                          ))}
+                                        </View>
+                                      ) : null}
+                                      {widgetPreviewData.spendTopCategories.slice(0, 3).map((cat) => (
+                                        <View key={cat.name} style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                                          <View style={{ width: 3, height: 10, borderRadius: 2, backgroundColor: cat.colorHex }} />
+                                          <Text style={{ color: txtPrimary, fontSize: 10, fontWeight: '700', flex: 1 }} numberOfLines={1}>
+                                            {cat.name}
+                                          </Text>
+                                          <Text style={{ color: txtSecondary, fontSize: 9, fontWeight: '600' }}>
+                                            {cat.pct}%
+                                          </Text>
+                                        </View>
+                                      ))}
+                                    </View>
+                                  ) : (
+                                    <Text style={{ color: cardItem.subColor, fontSize: 9, fontWeight: '700', marginTop: 4 }} numberOfLines={1}>
+                                      {cardItem.sub}
+                                    </Text>
+                                  )}
+                                </View>
+                              </View>
+
+                              <TouchableOpacity
+                                onPress={() => handlePinWidget(cardItem.kind)}
+                                disabled={pinningKind !== null}
+                                activeOpacity={0.75}
+                                style={[
+                                  styles.widgetPinBtn,
+                                  {
+                                    backgroundColor: colors.surface,
+                                    borderColor: colors.border,
+                                    borderWidth: 1,
+                                    paddingVertical: 8,
+                                    paddingHorizontal: 8,
+                                  },
+                                ]}
+                              >
+                                <Ionicons name="add-outline" size={14} color={colors.primary} />
+                                <Text style={[styles.widgetPinBtnText, { color: colors.textPrimary, fontSize: 11 }]} numberOfLines={1}>
+                                  {pinningKind === cardItem.kind ? 'Adding...' : cardItem.title}
+                                </Text>
+                              </TouchableOpacity>
+                            </View>
+                          ))}
+                        </View>
+                      </LinearGradient>
+                    </View>
+                  </>
+                );
+              })()}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -2051,5 +2509,58 @@ const styles = StyleSheet.create({
     fontSize: 11,
     textAlign: 'center',
     marginTop: SPACING.xl,
+  },
+  widgetPreviewLabel: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    letterSpacing: 0.7,
+  },
+  widgetWallpaperFrame: {
+    borderRadius: 16,
+    padding: 12,
+  },
+  widgetGlassCard: {
+    borderRadius: 18,
+    borderWidth: 0,
+    padding: 14,
+  },
+  widgetTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  widgetPill: {
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  widgetAlertChip: {
+    alignSelf: 'flex-start',
+    borderRadius: 999,
+    borderWidth: 1,
+    backgroundColor: 'rgba(244, 63, 94, 0.14)',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    marginTop: 5,
+  },
+  widgetQuadTile: {
+    flex: 1,
+    borderRadius: 12,
+    borderWidth: 1,
+    paddingHorizontal: 8,
+    paddingVertical: 7,
+  },
+  widgetPinBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    borderRadius: 10,
+    paddingVertical: 11,
+  },
+  widgetPinBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
   },
 });

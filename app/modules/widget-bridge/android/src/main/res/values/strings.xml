@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="widget_net_worth_description">Dashboard Total Net Worth ditto card with Cash &amp; Bank, Lent, Borrowed, Card Dues, and quick-add.</string>
+  <string name="widget_cash_description">Dedicated 2×2 Samsung One UI card showing your total Cash &amp; Bank balance.</string>
+  <string name="widget_net_worth_mini_description">Dedicated 2×2 Samsung One UI card showing your Total Net Worth and monthly trend.</string>
+  <string name="widget_spend_description">Dedicated 2×2 Samsung One UI card showing this month\'s operating spend.</string>
+  <string name="widget_budget_description">Dedicated 2×2 Samsung One UI card tracking Monthly Budget remaining and progress bar.</string>
+</resources>

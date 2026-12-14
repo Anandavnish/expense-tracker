@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <!-- Samsung One UI Frosted Night Glass (~53% airy translucent dark matching One UI widgets) -->
+  <color name="widget_card_bg">#8812141C</color>
+  <color name="widget_card_stroke">#33FFFFFF</color>
+  <color name="widget_divider">#26FFFFFF</color>
+  <color name="widget_pill_bg">#24FFFFFF</color>
+  <color name="widget_pill_stroke">#2EFFFFFF</color>
+  <color name="widget_track_bg">#33FFFFFF</color>
+
+  <!-- Crisp High-Contrast Night Typography -->
+  <color name="widget_text_primary">#FFFFFF</color>
+  <color name="widget_text_secondary">#E2E8F0</color>
+  <color name="widget_text_muted">#B0BAC9</color>
+
+  <!-- Locked Semantic Financial Tokens + Default Accent -->
+  <color name="widget_accent_default">#6366F1</color>
+  <color name="widget_income">#10B981</color>
+  <color name="widget_expense">#F43F5E</color>
+  <color name="widget_warning">#F59E0B</color>
+  <color name="widget_alert_bg">#33F43F5E</color>
+  <color name="widget_alert_stroke">#77F43F5E</color>
+</resources>

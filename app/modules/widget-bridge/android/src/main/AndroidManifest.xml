@@ -1,0 +1,79 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <!-- One UI Native Widget Configuration Activity (Opacity, Colours, Shape) -->
+    <activity
+      android:name="expo.modules.widgetbridge.WidgetConfigureActivity"
+      android:exported="true"
+      android:label="Widget settings"
+      android:theme="@style/Theme_WidgetConfigure">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+      </intent-filter>
+    </activity>
+
+    <!-- 1. Dashboard Ditto Card: Total Net Worth (4x2) -->
+    <receiver
+      android:name="expo.modules.widgetbridge.NetWorthWidgetProvider"
+      android:exported="true"
+      android:label="Total Net Worth">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/widget_net_worth_info" />
+    </receiver>
+
+    <!-- 2. Single 2x2 Card: Cash & Bank -->
+    <receiver
+      android:name="expo.modules.widgetbridge.CashWidgetProvider"
+      android:exported="true"
+      android:label="Cash &amp; Bank">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/widget_cash_info" />
+    </receiver>
+
+    <!-- 3. Single 2x2 Card: Net Worth -->
+    <receiver
+      android:name="expo.modules.widgetbridge.NetWorthCardWidgetProvider"
+      android:exported="true"
+      android:label="Net Worth">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/widget_net_worth_mini_info" />
+    </receiver>
+
+    <!-- 4. Single 2x2 Card: Monthly Spend -->
+    <receiver
+      android:name="expo.modules.widgetbridge.SpendWidgetProvider"
+      android:exported="true"
+      android:label="Monthly Spend">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/widget_spend_info" />
+    </receiver>
+
+    <!-- 5. Single 2x2 Card: Monthly Budget -->
+    <receiver
+      android:name="expo.modules.widgetbridge.BudgetWidgetProvider"
+      android:exported="true"
+      android:label="Monthly Budget">
+      <intent-filter>
+        <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+      </intent-filter>
+      <meta-data
+        android:name="android.appwidget.provider"
+        android:resource="@xml/widget_budget_info" />
+    </receiver>
+  </application>
+</manifest>

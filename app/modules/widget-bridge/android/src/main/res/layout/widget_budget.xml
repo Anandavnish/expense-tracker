@@ -1,0 +1,132 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools"
+  android:id="@android:id/background"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent">
+
+  <ImageView
+    android:id="@+id/widget_bg_image"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:src="@drawable/widget_card_bg"
+    android:scaleType="fitXY"
+    android:contentDescription="@null" />
+
+  <LinearLayout
+    android:id="@+id/card_content_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center_vertical"
+    android:padding="14dp">
+
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:orientation="horizontal"
+      android:gravity="center_vertical">
+
+      <TextView
+        android:id="@+id/card_title_label"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:text="Monthly budget"
+        android:textColor="@color/widget_text_muted"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:ellipsize="end" />
+
+      <TextView
+        android:id="@+id/budget_pct_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:background="@drawable/widget_pill_bg"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="3dp"
+        android:text="100%"
+        android:textColor="@color/widget_warning"
+        android:textSize="11.5sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:fontFeatureSettings="tnum" />
+    </LinearLayout>
+
+    <TextView
+      android:layout_width="match_parent"
+      android:layout_height="0dp"
+      android:layout_weight="1"
+      android:text="" />
+
+    <TextView
+      android:id="@+id/card_hero_val"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:text="₹0.2 left"
+      android:textColor="@color/widget_text_primary"
+      android:textSize="24sp"
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:fontFeatureSettings="tnum"
+      android:autoSizeTextType="uniform"
+      android:autoSizeMinTextSize="16sp"
+      android:autoSizeMaxTextSize="26sp"
+      android:autoSizeStepGranularity="1sp"
+      tools:targetApi="o" />
+
+    <ProgressBar
+      android:id="@+id/budget_progress_bar"
+      style="?android:attr/progressBarStyleHorizontal"
+      android:layout_width="match_parent"
+      android:layout_height="7dp"
+      android:layout_marginTop="8dp"
+      android:max="100"
+      android:progress="100"
+      android:progressDrawable="@drawable/widget_progress_bar" />
+
+    <TextView
+      android:id="@+id/card_sub_text"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="7dp"
+      android:text="₹7,999.8 of ₹8,000"
+      android:textColor="@color/widget_text_secondary"
+      android:textSize="12.5sp"
+      android:textStyle="bold"
+      android:maxLines="1"
+      android:ellipsize="end"
+      android:fontFeatureSettings="tnum" />
+  </LinearLayout>
+
+  <LinearLayout
+    android:id="@+id/card_signed_out_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center"
+    android:padding="14dp"
+    android:visibility="gone">
+
+    <TextView
+      android:id="@+id/card_signed_out_title"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:text="Monthly budget"
+      android:textColor="@color/widget_text_muted"
+      android:textSize="12sp"
+      android:textStyle="bold" />
+
+    <TextView
+      android:id="@+id/card_signed_out_subtitle"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="4dp"
+      android:text="Open app to sync"
+      android:textColor="@color/widget_text_primary"
+      android:textSize="13.5sp"
+      android:textStyle="bold"
+      android:gravity="center" />
+  </LinearLayout>
+</FrameLayout>

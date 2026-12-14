@@ -1,0 +1,7 @@
+{
+  "name": "widget-bridge",
+  "version": "1.0.0",
+  "description": "Local Expo SDK 58 Android home screen widget bridge and AppWidgetProviders",
+  "main": "index.ts",
+  "private": true
+}

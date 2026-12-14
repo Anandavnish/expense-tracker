@@ -1,0 +1,397 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  xmlns:tools="http://schemas.android.com/tools"
+  android:id="@android:id/background"
+  android:layout_width="match_parent"
+  android:layout_height="match_parent">
+
+  <!-- Dynamic borderless translucent background (opacity, Day/Night & shape configurable) -->
+  <ImageView
+    android:id="@+id/widget_bg_image"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:src="@drawable/widget_card_bg"
+    android:scaleType="fitXY"
+    android:contentDescription="@null" />
+
+  <!-- Active Signed-In Dashboard Total Net Worth Ditto Card -->
+  <LinearLayout
+    android:id="@+id/nw_content_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center_vertical"
+    android:paddingHorizontal="16dp"
+    android:paddingVertical="12dp">
+
+    <!-- Top Header Row: Title + Month Pill + Log (+) -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:orientation="horizontal"
+      android:gravity="center_vertical">
+
+      <TextView
+        android:id="@+id/nw_title_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Total Net Worth"
+        android:textColor="@color/widget_text_muted"
+        android:textSize="13sp"
+        android:textStyle="bold"
+        android:maxLines="1" />
+
+      <TextView
+        android:id="@+id/nw_month_badge"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="6dp"
+        android:background="@drawable/widget_pill_bg"
+        android:paddingHorizontal="7dp"
+        android:paddingVertical="2dp"
+        android:text="Dec 2026"
+        android:textColor="@color/widget_text_secondary"
+        android:textSize="10.5sp"
+        android:textStyle="bold"
+        android:maxLines="1" />
+
+      <TextView
+        android:layout_width="0dp"
+        android:layout_height="1dp"
+        android:layout_weight="1"
+        android:text="" />
+
+      <LinearLayout
+        android:id="@+id/nw_quick_add_btn"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/widget_pill_bg"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="4dp">
+
+        <ImageView
+          android:id="@+id/nw_quick_add_icon"
+          android:layout_width="14dp"
+          android:layout_height="14dp"
+          android:src="@drawable/ic_widget_add"
+          android:tint="@color/widget_accent_default"
+          android:contentDescription="Add transaction"
+          tools:ignore="UseAppTint" />
+
+        <TextView
+          android:id="@+id/nw_quick_add_label"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:layout_marginStart="3dp"
+          android:text="Log"
+          android:textColor="@color/widget_text_primary"
+          android:textSize="12sp"
+          android:textStyle="bold"
+          android:maxLines="1" />
+      </LinearLayout>
+    </LinearLayout>
+
+    <!-- Hero Amount + Month-over-Month Delta -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="2dp"
+      android:orientation="horizontal"
+      android:gravity="bottom">
+
+      <TextView
+        android:id="@+id/nw_hero_amount"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="−₹1,348"
+        android:textColor="@color/widget_text_primary"
+        android:textSize="30sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:fontFeatureSettings="tnum"
+        android:autoSizeTextType="uniform"
+        android:autoSizeMinTextSize="22sp"
+        android:autoSizeMaxTextSize="32sp"
+        android:autoSizeStepGranularity="1sp"
+        tools:targetApi="o" />
+
+      <TextView
+        android:id="@+id/nw_delta_text"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:layout_marginStart="10dp"
+        android:layout_marginBottom="4dp"
+        android:gravity="end"
+        android:text="↑ +₹5,025 (+79%)"
+        android:textColor="@color/widget_income"
+        android:textSize="12.5sp"
+        android:textStyle="bold"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:fontFeatureSettings="tnum" />
+    </LinearLayout>
+
+    <!-- Optional Credit Availability & Unlogged Calibration Pills -->
+    <LinearLayout
+      android:id="@+id/nw_pills_row"
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="5dp"
+      android:orientation="horizontal"
+      android:gravity="center_vertical">
+
+      <LinearLayout
+        android:id="@+id/nw_avail_credit_pill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/widget_pill_bg"
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="3dp">
+
+        <ImageView
+          android:id="@+id/nw_avail_credit_icon"
+          android:layout_width="12dp"
+          android:layout_height="12dp"
+          android:src="@drawable/ic_widget_card"
+          android:tint="@color/widget_accent_default"
+          android:contentDescription="Credit limit"
+          tools:ignore="UseAppTint" />
+
+        <TextView
+          android:id="@+id/nw_avail_credit_text"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:layout_marginStart="5dp"
+          android:text="Avail. Credit: ₹14,935 of ₹25,000"
+          android:textColor="@color/widget_text_secondary"
+          android:textSize="11sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:ellipsize="end" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:id="@+id/nw_unlogged_pill"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginStart="6dp"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:background="@drawable/widget_alert_pill_bg"
+        android:paddingHorizontal="7dp"
+        android:paddingVertical="3dp"
+        android:visibility="gone">
+
+        <TextView
+          android:id="@+id/nw_unlogged_text"
+          android:layout_width="wrap_content"
+          android:layout_height="wrap_content"
+          android:text="₹250 to log"
+          android:textColor="@color/widget_expense"
+          android:textSize="10.5sp"
+          android:textStyle="bold"
+          android:maxLines="1" />
+      </LinearLayout>
+    </LinearLayout>
+
+    <!-- Divider -->
+    <LinearLayout
+      android:id="@+id/nw_divider"
+      android:layout_width="match_parent"
+      android:layout_height="1dp"
+      android:layout_marginTop="8dp"
+      android:layout_marginBottom="8dp"
+      android:background="@color/widget_divider"
+      android:orientation="horizontal" />
+
+    <!-- 4-Column Breakdown Row matching Dashboard -->
+    <LinearLayout
+      android:layout_width="match_parent"
+      android:layout_height="wrap_content"
+      android:orientation="horizontal"
+      android:baselineAligned="false">
+
+      <LinearLayout
+        android:id="@+id/nw_col_liquid"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingEnd="4dp">
+
+        <TextView
+          android:id="@+id/nw_col_liquid_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="CASH &amp; BANK"
+          android:textColor="@color/widget_text_muted"
+          android:textSize="10sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:ellipsize="end" />
+
+        <TextView
+          android:id="@+id/nw_col_liquid_val"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="₹7,717"
+          android:textColor="@color/widget_text_primary"
+          android:textSize="14.5sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:fontFeatureSettings="tnum"
+          android:autoSizeTextType="uniform"
+          android:autoSizeMinTextSize="11sp"
+          android:autoSizeMaxTextSize="15sp"
+          android:autoSizeStepGranularity="1sp"
+          tools:targetApi="o" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:id="@+id/nw_col_lent"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingHorizontal="2dp">
+
+        <TextView
+          android:id="@+id/nw_col_lent_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="LENT"
+          android:textColor="@color/widget_text_muted"
+          android:textSize="10sp"
+          android:textStyle="bold"
+          android:maxLines="1" />
+
+        <TextView
+          android:id="@+id/nw_col_lent_val"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="+₹1,000"
+          android:textColor="@color/widget_income"
+          android:textSize="14.5sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:fontFeatureSettings="tnum"
+          android:autoSizeTextType="uniform"
+          android:autoSizeMinTextSize="11sp"
+          android:autoSizeMaxTextSize="15sp"
+          android:autoSizeStepGranularity="1sp"
+          tools:targetApi="o" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:id="@+id/nw_col_borrowed"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingHorizontal="2dp">
+
+        <TextView
+          android:id="@+id/nw_col_borrowed_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="BORROWED"
+          android:textColor="@color/widget_text_muted"
+          android:textSize="10sp"
+          android:textStyle="bold"
+          android:maxLines="1" />
+
+        <TextView
+          android:id="@+id/nw_col_borrowed_val"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="₹0"
+          android:textColor="@color/widget_text_secondary"
+          android:textSize="14.5sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:fontFeatureSettings="tnum"
+          android:autoSizeTextType="uniform"
+          android:autoSizeMinTextSize="11sp"
+          android:autoSizeMaxTextSize="15sp"
+          android:autoSizeStepGranularity="1sp"
+          tools:targetApi="o" />
+      </LinearLayout>
+
+      <LinearLayout
+        android:id="@+id/nw_col_card"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:orientation="vertical"
+        android:paddingStart="4dp">
+
+        <TextView
+          android:id="@+id/nw_col_card_label"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:text="CARD DUES"
+          android:textColor="@color/widget_text_muted"
+          android:textSize="10sp"
+          android:textStyle="bold"
+          android:maxLines="1" />
+
+        <TextView
+          android:id="@+id/nw_col_card_val"
+          android:layout_width="match_parent"
+          android:layout_height="wrap_content"
+          android:layout_marginTop="2dp"
+          android:text="₹10,065"
+          android:textColor="@color/widget_warning"
+          android:textSize="14.5sp"
+          android:textStyle="bold"
+          android:maxLines="1"
+          android:fontFeatureSettings="tnum"
+          android:autoSizeTextType="uniform"
+          android:autoSizeMinTextSize="11sp"
+          android:autoSizeMaxTextSize="15sp"
+          android:autoSizeStepGranularity="1sp"
+          tools:targetApi="o" />
+      </LinearLayout>
+    </LinearLayout>
+  </LinearLayout>
+
+  <!-- Signed-out / Initial Fallback View -->
+  <LinearLayout
+    android:id="@+id/nw_signed_out_container"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:gravity="center"
+    android:padding="16dp"
+    android:visibility="gone">
+
+    <TextView
+      android:id="@+id/nw_signed_out_eyebrow"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:text="EXPENSE TRACKER"
+      android:textColor="@color/widget_text_muted"
+      android:textSize="11sp"
+      android:textStyle="bold"
+      android:letterSpacing="0.08" />
+
+    <TextView
+      android:id="@+id/nw_signed_out_subtitle"
+      android:layout_width="wrap_content"
+      android:layout_height="wrap_content"
+      android:layout_marginTop="6dp"
+      android:text="Open Expense Tracker to sync live balances"
+      android:textColor="@color/widget_text_primary"
+      android:textSize="14sp"
+      android:textStyle="bold"
+      android:gravity="center" />
+  </LinearLayout>
+</FrameLayout>

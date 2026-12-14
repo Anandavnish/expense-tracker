@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useCallback } from 'react';
-import { View, Text, StyleSheet, Platform, AppState } from 'react-native';
+import { View, Text, StyleSheet, Platform, AppState, Linking } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { ActivityIndicator } from 'react-native-paper';
 import {
@@ -223,6 +223,91 @@ export const RootNavigator = () => {
       sub.remove();
     };
   }, [navigateOrQueue]);
+
+  // Handle Android home screen widget deep links (`expensetracker://widget/*`)
+  const handleWidgetDeepLink = useCallback(
+    (rawUrl?: string | null) => {
+      if (!rawUrl || !rawUrl.startsWith('expensetracker://widget')) return;
+      let routeTarget: { screen: string; params: any } = {
+        screen: 'MainTabs',
+        params: { screen: 'Dashboard' },
+      };
+
+      const withoutScheme = rawUrl.replace(/^expensetracker:\/\/widget\/?/i, '');
+      const [pathPart, queryPart] = withoutScheme.split('?');
+      const path = (pathPart || '').toLowerCase();
+
+      if (path === 'add') {
+        routeTarget = {
+          screen: 'AddTransaction',
+          params: {
+            prefillSource: 'manual',
+            dispatchTimestamp: Date.now(),
+          },
+        };
+      } else if (path === 'transactions') {
+        routeTarget = {
+          screen: 'MainTabs',
+          params: { screen: 'Transactions' },
+        };
+      } else if (path === 'budgets') {
+        routeTarget = {
+          screen: 'MainTabs',
+          params: { screen: 'Budgets' },
+        };
+      } else if (path === 'borrows') {
+        routeTarget = {
+          screen: 'Borrows',
+          params: undefined,
+        };
+      } else if (path === 'card') {
+        const queryParams = new URLSearchParams(queryPart || '');
+        const queryCardId = queryParams.get('accountId');
+        const accountsList = useFinanceStore.getState().accounts;
+        const matchedCard =
+          (queryCardId ? accountsList.find((a) => a.id === queryCardId) : undefined) ||
+          accountsList.find((a) => a.type === 'credit_card');
+        if (matchedCard) {
+          routeTarget = {
+            screen: 'AccountDetail',
+            params: { accountId: matchedCard.id },
+          };
+        }
+      }
+
+      if (session && navigationRef.isReady()) {
+        navigateOrQueue(routeTarget.screen, routeTarget.params);
+      } else {
+        pendingNavRef.current = routeTarget;
+      }
+    },
+    [session, navigateOrQueue]
+  );
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    Linking.getInitialURL()
+      .then((initialUrl) => {
+        if (initialUrl) handleWidgetDeepLink(initialUrl);
+      })
+      .catch(() => {});
+
+    const urlSub = Linking.addEventListener('url', ({ url }) => {
+      handleWidgetDeepLink(url);
+    });
+
+    return () => {
+      urlSub.remove();
+    };
+  }, [handleWidgetDeepLink]);
+
+  useEffect(() => {
+    if (session && pendingNavRef.current && navigationRef.isReady()) {
+      const { screen, params } = pendingNavRef.current;
+      pendingNavRef.current = null;
+      navigateOrQueue(screen, params);
+    }
+  }, [session, navigateOrQueue]);
 
   // Check for app releases / APK updates on launch
   useEffect(() => {
