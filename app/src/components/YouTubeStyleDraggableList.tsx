@@ -7,7 +7,7 @@ import {
   PanResponder,
 } from 'react-native';
 import * as Haptics from 'expo-haptics';
-import { COLORS, SPACING, ThemeColors } from '../theme/tokens';
+import { COLORS, ThemeColors } from '../theme/tokens';
 
 interface DraggableRowItemProps<T> {
   item: T;
@@ -377,13 +377,13 @@ const styles = StyleSheet.create({
   itemCard: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: SPACING.md,
+    paddingHorizontal: 12,
     borderRadius: 12,
     borderWidth: 1,
-    gap: 10,
+    gap: 8,
   },
   dragHandleTouchArea: {
-    width: 36,
+    width: 28,
     height: 48,
     alignItems: 'center',
     justifyContent: 'center',

@@ -1,7 +1,7 @@
 // web/src/pages/AccountDetailPage.tsx
 import React, { useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { Trash2, Edit3, Plus, CreditCard } from 'lucide-react';
+import { Trash2, Edit3, Plus, CreditCard, ArrowLeftRight } from 'lucide-react';
 import { useFinanceStore } from '../store/financeStore';
 import { formatCurrency } from '../utils/format';
 import { BankLogo } from '../components/BankLogo';
@@ -169,6 +169,14 @@ export const AccountDetailPage: React.FC = () => {
             <Plus className="w-3.5 h-3.5" />
             {isCreditCard ? 'Log / Pay Bill' : 'Log Transaction'}
           </button>
+          {accounts.length >= 2 && (
+            <button
+              onClick={() => onOpenAddTransaction(account.id, 'transfer')}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold btn-soft-accent cursor-pointer transition"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" /> Transfer
+            </button>
+          )}
           <button
             onClick={() => setEditModalOpen(true)}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-[var(--surface-elevated)] border border-[var(--border)] hover:border-[var(--accent)] cursor-pointer transition"

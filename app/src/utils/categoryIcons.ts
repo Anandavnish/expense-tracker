@@ -12,6 +12,13 @@ export const getCategoryIcon = (
 ): keyof typeof Ionicons.glyphMap => {
   const lower = (category || '').toLowerCase();
 
+  if (lower === 'self transfer') {
+    return 'swap-horizontal-outline';
+  }
+  if (lower === 'credit card payment') {
+    return 'card-outline';
+  }
+
   if (type === 'income') {
     if (lower.includes('pocket') || lower.includes('allowance')) return 'wallet-outline';
     if (lower.includes('salary')) return 'cash-outline';
@@ -95,6 +102,12 @@ export const getCategoryColor = (
   mode: 'dark' | 'light' = 'dark'
 ): { bg: string; text: string } => {
   const financial = LOCKED_FINANCIAL_TOKENS[mode];
+  const lowerCat = (category || '').trim().toLowerCase();
+
+  if (lowerCat === 'self transfer' || lowerCat === 'credit card payment') {
+    const fallbackAccent = _accentHex || financial.income;
+    return { bg: `${fallbackAccent}1E`, text: fallbackAccent };
+  }
 
   // Strictly locked semantic financial tokens
   if (type === 'income') {

@@ -26,6 +26,13 @@ import { TactileButton } from '../../components/TactileButton';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
 import { EditButton, EditIcon } from '../../components/EditButton';
 import { getCategoryIcon, getCategoryColor } from '../../utils/categoryIcons';
+import {
+  isInternalTransferTx,
+  isReservedTransferCategory,
+  isTxExcludedFromSpending,
+  isTxManuallyExcludedFromSpending,
+  type SpendingExclusionFilter,
+} from '../../utils/financeMath';
 import { supabase } from '../../services/supabase';
 
 // Enable LayoutAnimation for Android
@@ -60,12 +67,22 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
     categories,
     transactions,
     selectedMonth,
+    excludedSpendingCategories,
+    excludedSpendingTxIds,
     setBudgetOptimistic,
     deleteBudgetOptimistic,
     inlineError,
     setInlineError,
     isMonthLocked,
   } = useFinanceStore();
+
+  const spendingFilter = useMemo<SpendingExclusionFilter>(
+    () => ({
+      excludedCategories: excludedSpendingCategories,
+      excludedTxIds: excludedSpendingTxIds,
+    }),
+    [excludedSpendingCategories, excludedSpendingTxIds]
+  );
 
   const isLocked = isMonthLocked(selectedMonth);
 
@@ -108,7 +125,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
     [budgetSummaries]
   );
   const categorySummaries = useMemo(
-    () => budgetSummaries.filter((b) => b.category !== null && b.category !== 'Credit Card Payment'),
+    () => budgetSummaries.filter((b) => b.category !== null && !isReservedTransferCategory(b.category)),
     [budgetSummaries]
   );
 
@@ -118,7 +135,7 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
     const add = (c?: string | null) => {
       if (!c) return;
       const clean = c.trim();
-      if (!clean || clean === 'Credit Card Payment' || clean === 'Overall Budget') return;
+      if (!clean || isReservedTransferCategory(clean) || clean === 'Overall Budget') return;
       const lower = clean.toLowerCase();
       if (!set.has(lower)) {
         set.add(lower);
@@ -133,12 +150,21 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
     return list;
   }, [categories, transactions, budgetSummaries]);
 
-  // Calculate live spending totals for this period (excluding credit card payment settlements)
-  const totalExpensesThisMonth = useMemo(() => {
-    return transactions
-      .filter((t) => t.type === 'expense' && t.category !== 'Credit Card Payment' && t.date.startsWith(selectedMonth))
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  }, [transactions, selectedMonth]);
+  // Calculate live spending totals for this period (excluding internal transfers, CC settlements, and hidden spending)
+  const { totalExpensesThisMonth, excludedExpensesThisMonth } = useMemo(() => {
+    let included = 0;
+    let excluded = 0;
+    for (const t of transactions) {
+      if (t.type !== 'expense' || isInternalTransferTx(t) || !t.date.startsWith(selectedMonth)) continue;
+      const amt = Number(t.amount || 0);
+      if (isTxExcludedFromSpending(t, spendingFilter)) {
+        excluded += amt;
+      } else {
+        included += amt;
+      }
+    }
+    return { totalExpensesThisMonth: included, excludedExpensesThisMonth: excluded };
+  }, [transactions, selectedMonth, spendingFilter]);
 
   const totalBudgetLimit = useMemo(() => {
     if (overallSummary && Number(overallSummary.monthly_limit) > 0) {
@@ -188,13 +214,14 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
     return transactions
       .filter((t) => {
         if (t.type !== 'expense') return false;
-        if (t.category === 'Credit Card Payment') return false;
+        if (isInternalTransferTx(t)) return false;
         if (!t.date.startsWith(selectedMonth)) return false;
-        if (target === null) return true;
+        if (target === null) return !isTxExcludedFromSpending(t, spendingFilter);
+        if (isTxManuallyExcludedFromSpending(t, excludedSpendingTxIds)) return false;
         return t.category.toLowerCase() === target.toLowerCase();
       })
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  }, [transactions, selectedMonth, selectedCategory]);
+  }, [transactions, selectedMonth, selectedCategory, spendingFilter, excludedSpendingTxIds]);
 
   const isEditingExisting = useMemo(() => {
     const target = selectedCategory === 'Overall Budget' ? null : selectedCategory;
@@ -766,6 +793,11 @@ export const BudgetsScreen: React.FC<BudgetsScreenProps> = ({ route }) => {
                   </View>
                 )}
               </View>
+              {excludedExpensesThisMonth > 0 && (
+                <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textMuted, marginTop: 8 }}>
+                  Excludes ₹{excludedExpensesThisMonth.toLocaleString('en-IN', { maximumFractionDigits: 0 })} hidden spend
+                </Text>
+              )}
             </>
           ) : (
             <Text style={[styles.emptySubtitle, { color: colors.textSecondary, textAlign: 'left', marginTop: SPACING.xs, marginBottom: 0 }]}>

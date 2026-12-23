@@ -7,8 +7,9 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { Account, Transaction } from '../types/database';
 import {
   CollapsedTransactionEntry,
+  isInternalTransferTx,
   isCreditCardPaymentTx,
-  getCreditCardPaymentDisplayInfo,
+  getInternalTransferDisplayInfo,
   computeCashflowTotals,
 } from '../utils/financeMath';
 
@@ -82,6 +83,7 @@ export function generateStatementHtml(options: StatementExportOptions): string {
           const tx = entry.transaction;
           const pairedTx = entry.pairedTransaction;
           const amt = Number(tx.amount || 0);
+          const isInternalTransfer = isInternalTransferTx(tx);
           const isCardBill = isCreditCardPaymentTx(tx);
           const isIncome = tx.type === 'income';
           const isLent = tx.type === 'borrow_given';
@@ -93,10 +95,10 @@ export function generateStatementHtml(options: StatementExportOptions): string {
           let sign = '−';
           let amountColor = '#E11D48';
 
-          if (isCardBill) {
+          if (isInternalTransfer) {
             typeBadgeBg = '#EEF2FF';
             typeBadgeColor = '#4F46E5';
-            typeLabel = 'Card Bill';
+            typeLabel = isCardBill ? 'Card Bill' : 'Transfer';
             sign = '⇄ ';
             amountColor = '#475569';
           } else if (isIncome) {
@@ -120,8 +122,8 @@ export function generateStatementHtml(options: StatementExportOptions): string {
           }
 
           const pairInfo =
-            isCardBill && pairedTx
-              ? getCreditCardPaymentDisplayInfo(tx, pairedTx, accounts)
+            isInternalTransfer && pairedTx
+              ? getInternalTransferDisplayInfo(tx, pairedTx, accounts)
               : null;
 
           const accountName =

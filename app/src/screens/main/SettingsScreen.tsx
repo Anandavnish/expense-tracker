@@ -37,6 +37,7 @@ import { filterTransactionsForCsv } from '../../services/csvExport';
 import { exportTransactionsStatement } from '../../services/statementExport';
 import { TactileButton } from '../../components/TactileButton';
 import { BankLogo } from '../../components/BankLogo';
+import { AnimatedTrendArrow } from '../../components/AnimatedTrendArrow';
 import { useKeyboard } from '../../hooks/useKeyboard';
 import { KeyboardAwareScrollView } from '../../components/KeyboardAwareScrollView';
 import * as Haptics from 'expo-haptics';
@@ -95,6 +96,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
     loanPayments,
     budgetSummaries,
     selectedMonth,
+    excludedSpendingCategories,
+    excludedSpendingTxIds,
+    netWorthExcludedAccountIds,
+    netWorthExcludeLent,
+    netWorthExcludeBorrowed,
   } = useFinanceStore();
   const { keyboardHeight, isKeyboardVisible } = useKeyboard();
   const byokScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
@@ -115,6 +121,15 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
       budgetSummaries,
       selectedMonth,
       accentHex: colors.primary,
+      spendingFilter: {
+        excludedCategories: excludedSpendingCategories,
+        excludedTxIds: excludedSpendingTxIds,
+      },
+      netWorthFilter: {
+        excludedAccountIds: netWorthExcludedAccountIds,
+        excludeLent: netWorthExcludeLent,
+        excludeBorrowed: netWorthExcludeBorrowed,
+      },
     });
   }, [
     user,
@@ -126,6 +141,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
     budgetSummaries,
     selectedMonth,
     colors.primary,
+    excludedSpendingCategories,
+    excludedSpendingTxIds,
+    netWorthExcludedAccountIds,
+    netWorthExcludeLent,
+    netWorthExcludeBorrowed,
   ]);
 
   const handleOpenWidgetsModal = async () => {
@@ -1807,30 +1827,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({ navigation, rout
                                 </Text>
                               </View>
                             </View>
-                            <View style={[styles.widgetPill, { backgroundColor: pillBg, borderColor: cardStroke }]}>
-                              <Text style={{ color: colors.primary, fontSize: 10, fontWeight: '800' }}>+ Log</Text>
-                            </View>
                           </View>
 
-                          <View style={{ flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between', marginTop: 4 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 4 }}>
                             <Text style={{ color: txtPrimary, fontSize: 22, fontWeight: '800' }}>
                               {widgetPreviewData.netWorthText}
                             </Text>
-                            {widgetPreviewData.netWorthDeltaText ? (
-                              <Text
-                                style={{
-                                  fontSize: 10,
-                                  fontWeight: '700',
-                                  color:
-                                    widgetPreviewData.netWorthDeltaDir === 'up'
-                                      ? incomeClr
-                                      : widgetPreviewData.netWorthDeltaDir === 'down'
-                                      ? expenseClr
-                                      : txtMuted,
-                                }}
-                              >
-                                {widgetPreviewData.netWorthDeltaText}
-                              </Text>
+                            {widgetPreviewData.netWorthDeltaText && widgetPreviewData.netWorthDeltaDir !== 'none' ? (
+                              <AnimatedTrendArrow
+                                direction={
+                                  widgetPreviewData.netWorthDeltaDir === 'up'
+                                    ? 'up'
+                                    : widgetPreviewData.netWorthDeltaDir === 'down'
+                                    ? 'down'
+                                    : 'neutral'
+                                }
+                                size={18}
+                                color={
+                                  widgetPreviewData.netWorthDeltaDir === 'up'
+                                    ? incomeClr
+                                    : widgetPreviewData.netWorthDeltaDir === 'down'
+                                    ? expenseClr
+                                    : txtMuted
+                                }
+                              />
                             ) : null}
                           </View>
 

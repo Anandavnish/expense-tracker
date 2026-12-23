@@ -36,6 +36,13 @@ export { getCategoryToken };
 export function getCategoryLucideIcon(category: string, type?: TransactionType): LucideIcon {
   const lower = (category || '').toLowerCase();
 
+  if (lower === 'self transfer') {
+    return ArrowLeftRight;
+  }
+  if (lower === 'credit card payment') {
+    return CreditCard;
+  }
+
   if (type === 'income') {
     if (lower.includes('pocket') || lower.includes('allowance')) return Wallet;
     if (lower.includes('salary')) return Banknote;
@@ -117,6 +124,10 @@ export function getCategoryColorStyle(
   mode: 'dark' | 'light' = 'dark'
 ): { bg: string; text: string } {
   const financial = LOCKED_FINANCIAL_TOKENS[mode];
+  const lower = (category || '').trim().toLowerCase();
+  if (lower === 'self transfer' || lower === 'credit card payment') {
+    return { bg: 'var(--accent-muted)', text: 'var(--accent)' };
+  }
   if (type === 'income') return { bg: financial.incomeMuted, text: financial.income };
   if (type === 'borrow_given') return { bg: financial.lentMuted, text: financial.lent };
   if (type === 'borrow_taken') return { bg: financial.borrowedMuted, text: financial.borrowed };

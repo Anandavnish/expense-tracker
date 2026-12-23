@@ -24,9 +24,11 @@ export function App() {
   const { setOnline } = useOfflineQueueStore();
   const [addTxOpen, setAddTxOpen] = useState(false);
   const [addTxDefaultAccountId, setAddTxDefaultAccountId] = useState<string | undefined>(undefined);
+  const [addTxDefaultMode, setAddTxDefaultMode] = useState<'transfer' | undefined>(undefined);
 
-  const openAddTransaction = (defaultAccountId?: string) => {
+  const openAddTransaction = (defaultAccountId?: string, defaultMode?: 'transfer') => {
     setAddTxDefaultAccountId(defaultAccountId);
+    setAddTxDefaultMode(defaultMode);
     setAddTxOpen(true);
   };
 
@@ -100,9 +102,11 @@ export function App() {
       <AddTransactionModal
         isOpen={addTxOpen}
         defaultAccountId={addTxDefaultAccountId}
+        defaultMode={addTxDefaultMode}
         onClose={() => {
           setAddTxOpen(false);
           setAddTxDefaultAccountId(undefined);
+          setAddTxDefaultMode(undefined);
         }}
       />
     </BrowserRouter>

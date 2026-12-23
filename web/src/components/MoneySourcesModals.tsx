@@ -147,10 +147,12 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
   const {
     accounts,
     transactions,
+    netWorthExcludedAccountIds,
     createAccountOptimistic,
     updateAccountOptimistic,
     deleteAccountOptimistic,
     reorderAccounts,
+    setAccountIncludedInNetWorth,
   } = useFinanceStore();
 
   const initial = computeInitialFormValues(initialMode, initialEditAccount, initialPresetType);
@@ -171,6 +173,9 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
   const [editBillingCycleDay, setEditBillingCycleDay] = useState(initial.billingCycleDay);
   const [editPaymentDueDay, setEditPaymentDueDay] = useState(initial.paymentDueDay);
   const [editBilledDue, setEditBilledDue] = useState(initial.billedDue);
+  const [editIncludeInNetWorth, setEditIncludeInNetWorth] = useState(() =>
+    initial.editingAccount ? !netWorthExcludedAccountIds.includes(initial.editingAccount.id) : true
+  );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -189,6 +194,9 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
     setEditBillingCycleDay(next.billingCycleDay);
     setEditPaymentDueDay(next.paymentDueDay);
     setEditBilledDue(next.billedDue);
+    setEditIncludeInNetWorth(
+      next.editingAccount ? !netWorthExcludedAccountIds.includes(next.editingAccount.id) : true
+    );
     setView('form');
   };
 
@@ -269,6 +277,7 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
           setSaving(false);
           return;
         }
+        setAccountIncludedInNetWorth(editingAccount.id, editIncludeInNetWorth);
       } else {
         const res = await createAccountOptimistic({
           user_id: user.id,
@@ -278,6 +287,9 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
           setFormError(res.error || 'Failed to create money source');
           setSaving(false);
           return;
+        }
+        if (res.account && !editIncludeInNetWorth) {
+          setAccountIncludedInNetWorth(res.account.id, false);
         }
       }
       setSaving(false);
@@ -774,6 +786,23 @@ const MoneySourcesDialog: React.FC<Omit<MoneySourcesModalProps, 'isOpen'>> = ({
                   </div>
                 </div>
               ) : null}
+
+              <label className="flex items-center justify-between gap-3 p-3 rounded-xl bg-[var(--surface-elevated)]/60 border border-[var(--border)] cursor-pointer">
+                <div>
+                  <p className="text-xs font-semibold text-[var(--text-primary)]">
+                    Include in Total Net Worth
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Turn off to track this source without counting its balance in Total Net Worth
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={editIncludeInNetWorth}
+                  onChange={(e) => setEditIncludeInNetWorth(e.target.checked)}
+                  className="w-4 h-4 accent-[var(--accent)] shrink-0"
+                />
+              </label>
             </div>
 
             {/* Footer */}

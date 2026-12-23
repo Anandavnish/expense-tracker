@@ -38,10 +38,13 @@ import {
 import { compareTransactionsNewestFirst } from '../../utils/transactionSort';
 import {
   CollapsedTransactionEntry,
-  collapseCreditCardPaymentPairs,
+  SELF_TRANSFER_CATEGORY,
+  collapseInternalTransferPairs,
   computeCashflowTotals,
-  getCreditCardPaymentDisplayInfo,
+  getInternalTransferDisplayInfo,
   isCreditCardPaymentTx,
+  isInternalTransferTx,
+  isSelfTransferTx,
 } from '../../utils/financeMath';
 
 type DateFilterOption = 'this_month' | 'last_30_days' | 'all' | 'custom';
@@ -154,6 +157,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
   const [selectedTypes, setSelectedTypes] = useState<TransactionType[]>([]);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
+  const [transfersOnly, setTransfersOnly] = useState(false);
   const [categoryTypeTab, setCategoryTypeTab] = useState<CategoryTab>('all');
 
   // Modal & Date Picker States
@@ -166,11 +170,16 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     const incomeSet = new Set<string>(incomeCategories);
     const borrowSet = new Set<string>(DEFAULT_BORROW_CATEGORIES);
     let hasCardPaymentTx = false;
+    let hasSelfTransferTx = false;
 
     transactions.forEach((tx) => {
       if (!tx.category) return;
       if (isCreditCardPaymentTx(tx)) {
         hasCardPaymentTx = true;
+        return;
+      }
+      if (isSelfTransferTx(tx)) {
+        hasSelfTransferTx = true;
         return;
       }
       if (tx.type === 'expense') {
@@ -190,6 +199,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         ...expenseList,
         ...incomeList,
         ...borrowList,
+        ...(hasSelfTransferTx ? [SELF_TRANSFER_CATEGORY] : []),
         ...(hasCardPaymentTx ? ['Credit Card Payment'] : []),
       ])
     );
@@ -232,6 +242,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
   };
 
   const handleQuickTypeSelect = (t: TransactionType | 'all') => {
+    setTransfersOnly(false);
     if (t === 'all') {
       setSelectedTypes([]);
       setCategoryTypeTab('all');
@@ -273,6 +284,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     setSelectedTypes([]);
     setSelectedCategories([]);
     setSelectedAccountId(null);
+    setTransfersOnly(false);
     setCategoryTypeTab('all');
   };
 
@@ -283,11 +295,12 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     if (selectedTypes.length > 0) count += selectedTypes.length;
     if (selectedCategories.length > 0) count += selectedCategories.length;
     if (selectedAccountId) count++;
+    if (transfersOnly) count++;
     if (searchQuery.trim().length > 0) count++;
     return count;
-  }, [dateFilter, selectedTypes, selectedCategories, selectedAccountId, searchQuery]);
+  }, [dateFilter, selectedTypes, selectedCategories, selectedAccountId, transfersOnly, searchQuery]);
 
-  // Filtered & Collapsed Transactions (collapses Bank+Card bill payment pairs into 1 row in All-Accounts view)
+  // Filtered & Collapsed Transactions (collapses internal transfer pairs into 1 row in All-Accounts view)
   const filteredEntries = useMemo<CollapsedTransactionEntry[]>(() => {
     const today = new Date();
     const thirtyDaysAgo = new Date();
@@ -297,7 +310,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     const query = debouncedQuery.trim().toLowerCase();
     const baseEntries: CollapsedTransactionEntry[] = selectedAccountId
       ? transactions.map((transaction) => ({ transaction }))
-      : collapseCreditCardPaymentPairs(transactions, accounts);
+      : collapseInternalTransferPairs(transactions, accounts);
 
     return baseEntries.filter((entry) => {
       const tx = entry.transaction;
@@ -306,7 +319,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
       // 1. Search Query (note, person_name, category, amount, source/target accounts)
       if (query) {
         const pairInfo = paired
-          ? getCreditCardPaymentDisplayInfo(tx, paired, accounts)
+          ? getInternalTransferDisplayInfo(tx, paired, accounts)
           : null;
         const noteMatch =
           (tx.note || '').toLowerCase().includes(query) ||
@@ -338,9 +351,11 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         if (customTo && tx.date > customTo) return false;
       }
 
-      // 3. Type filter (Credit Card Payment is an internal debt transfer, not operating Income or Expense)
-      if (selectedTypes.length > 0) {
-        if (isCreditCardPaymentTx(tx)) return false;
+      // 3. Type & Transfers filter (Internal transfers are excluded from operating Income or Expense)
+      if (transfersOnly) {
+        if (!isInternalTransferTx(tx)) return false;
+      } else if (selectedTypes.length > 0) {
+        if (isInternalTransferTx(tx)) return false;
         if (!selectedTypes.includes(tx.type)) return false;
       }
 
@@ -367,6 +382,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
     selectedTypes,
     selectedCategories,
     selectedAccountId,
+    transfersOnly,
     accountMap,
   ]);
 
@@ -436,7 +452,7 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
 
       groups[d].data.push(entry);
       const amt = Number(tx.amount || 0);
-      if (!isCreditCardPaymentTx(tx)) {
+      if (!isInternalTransferTx(tx)) {
         if (tx.type === 'expense') {
           groups[d].totalExpense += amt;
         } else if (tx.type === 'income') {
@@ -737,8 +753,8 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
         ).map((item) => {
           const isAll = item.key === 'all';
           const active = isAll
-            ? selectedTypes.length === 0
-            : selectedTypes.includes(item.key as TransactionType);
+            ? selectedTypes.length === 0 && !transfersOnly
+            : !transfersOnly && selectedTypes.includes(item.key as TransactionType);
 
           return (
             <TouchableOpacity
@@ -883,6 +899,36 @@ export const TransactionsScreen: React.FC<TransactionsScreenProps> = ({ navigati
             ) : (
               <Ionicons name="chevron-down" size={11} color={colors.textMuted} />
             )}
+          </TouchableOpacity>
+
+          {/* Transfers Toggle Pill */}
+          <TouchableOpacity
+            onPress={() => {
+              const next = !transfersOnly;
+              setTransfersOnly(next);
+              if (next) setSelectedTypes([]);
+            }}
+            style={[
+              styles.quickPill,
+              transfersOnly && {
+                borderColor: accent.hex,
+                backgroundColor: accent.hex + '18',
+              },
+            ]}
+          >
+            <Ionicons
+              name="swap-horizontal-outline"
+              size={13}
+              color={transfersOnly ? accent.hex : colors.textSecondary}
+            />
+            <Text
+              style={[
+                styles.quickPillText,
+                transfersOnly && { color: accent.hex, fontWeight: '700' },
+              ]}
+            >
+              Transfers
+            </Text>
           </TouchableOpacity>
 
           {/* Active Category Badges with quick dismissal */}

@@ -135,13 +135,13 @@ class SpendWidgetProvider : AppWidgetProvider() {
       WidgetStorage.applyBackgroundStyle(views, style, palette)
 
       if (!isPreview) {
-        val openTxPi = WidgetStorage.createDeepLinkPendingIntent(
+        val openSpendCatsPi = WidgetStorage.createDeepLinkPendingIntent(
           context,
-          "expensetracker://widget/transactions",
+          "expensetracker://widget/dashboard?section=spending_by_category",
           501
         )
-        views.setOnClickPendingIntent(android.R.id.background, openTxPi)
-        views.setOnClickPendingIntent(R.id.card_signed_out_container, openTxPi)
+        views.setOnClickPendingIntent(android.R.id.background, openSpendCatsPi)
+        views.setOnClickPendingIntent(R.id.card_signed_out_container, openSpendCatsPi)
       }
 
       if (!data.hasData || !data.isSignedIn) {

@@ -49,6 +49,7 @@ export interface Transaction {
   source: TransactionSource;
   paid_by_friend?: boolean | null;
   friend_name?: string | null;
+  exclude_from_spending?: boolean | null;
   created_at: string;
 }
 
@@ -128,6 +129,11 @@ export interface UserPreferences {
   theme_mode?: 'dark' | 'light' | 'system';
   theme_style?: 'precision_obsidian' | 'warm_executive' | 'swiss_minimal' | 'system_wallpaper';
   show_ai_overview?: boolean;
+  excluded_spending_categories?: string[];
+  excluded_spending_tx_ids?: string[];
+  net_worth_excluded_account_ids?: string[];
+  net_worth_exclude_lent?: boolean;
+  net_worth_exclude_borrowed?: boolean;
 }
 
 export interface Profile {

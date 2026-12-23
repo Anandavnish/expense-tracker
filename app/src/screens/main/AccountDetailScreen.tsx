@@ -707,6 +707,26 @@ export const AccountDetailScreen: React.FC<AccountDetailScreenProps> = ({
                 {isCreditCard ? 'Log Expense' : 'Add Transaction'}
               </Text>
             </TouchableOpacity>
+
+            {accounts.length >= 2 && (
+              <TouchableOpacity
+                style={[styles.quickActionButton, { borderColor: colors.border }]}
+                onPress={() =>
+                  navigation.navigate('AddTransaction', {
+                    prefillMode: 'transfer',
+                    ...(isCreditCard
+                      ? { prefillToAccountId: account.id }
+                      : { accountId: account.id }),
+                  })
+                }
+                activeOpacity={0.7}
+              >
+                <Ionicons name="swap-horizontal-outline" size={18} color={accent.hex} />
+                <Text style={[styles.quickActionText, { color: colors.textPrimary, fontWeight: '700' }]}>
+                  Transfer
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
         )}
 

@@ -84,7 +84,6 @@ class NetWorthWidgetProvider : AppWidgetProvider() {
       // Palette-aware typography across Day / Night / Auto
       views.setTextColor(R.id.nw_title_label, palette.textMuted)
       views.setTextColor(R.id.nw_month_badge, palette.textSecondary)
-      views.setTextColor(R.id.nw_quick_add_label, palette.textPrimary)
       views.setTextColor(R.id.nw_hero_amount, palette.textPrimary)
       views.setTextColor(R.id.nw_avail_credit_text, palette.textSecondary)
       views.setTextColor(R.id.nw_col_liquid_label, palette.textMuted)
@@ -97,20 +96,19 @@ class NetWorthWidgetProvider : AppWidgetProvider() {
       views.setTextViewText(R.id.nw_month_badge, data.monthLabel)
       views.setTextViewText(R.id.nw_hero_amount, data.netWorthText)
 
-      views.setInt(R.id.nw_quick_add_icon, "setColorFilter", accentColor)
       views.setInt(R.id.nw_avail_credit_icon, "setColorFilter", accentColor)
 
       if (data.netWorthDeltaText.isNotBlank() && data.netWorthDeltaDir != "none") {
-        views.setViewVisibility(R.id.nw_delta_text, View.VISIBLE)
-        views.setTextViewText(R.id.nw_delta_text, data.netWorthDeltaText)
-        val deltaColor = when (data.netWorthDeltaDir) {
-          "up" -> palette.incomeColor
-          "down" -> palette.expenseColor
-          else -> palette.textMuted
+        views.setViewVisibility(R.id.nw_delta_icon, View.VISIBLE)
+        val (deltaIconRes, deltaColor) = when (data.netWorthDeltaDir) {
+          "up" -> Pair(R.drawable.ic_widget_trend_up, palette.incomeColor)
+          "down" -> Pair(R.drawable.ic_widget_trend_down, palette.expenseColor)
+          else -> Pair(R.drawable.ic_widget_trend_neutral, palette.textMuted)
         }
-        views.setTextColor(R.id.nw_delta_text, deltaColor)
+        views.setImageViewResource(R.id.nw_delta_icon, deltaIconRes)
+        views.setInt(R.id.nw_delta_icon, "setColorFilter", deltaColor)
       } else {
-        views.setViewVisibility(R.id.nw_delta_text, View.GONE)
+        views.setViewVisibility(R.id.nw_delta_icon, View.GONE)
       }
 
       val showMetaRow = data.hasAvailCredit || data.hasUnloggedGap
@@ -155,7 +153,6 @@ class NetWorthWidgetProvider : AppWidgetProvider() {
       )
 
       if (!isPreview) {
-        views.setOnClickPendingIntent(R.id.nw_quick_add_btn, openAddPi)
         views.setOnClickPendingIntent(R.id.nw_col_liquid, openDashboardPi)
         views.setOnClickPendingIntent(R.id.nw_col_lent, openBorrowsPi)
         views.setOnClickPendingIntent(R.id.nw_col_borrowed, openBorrowsPi)

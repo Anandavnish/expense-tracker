@@ -10,6 +10,7 @@ import {
   ActivityIndicator,
   BackHandler,
   Alert,
+  Switch,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -44,12 +45,9 @@ import { normalizeTimeTo24h } from '../../utils/transactionSort';
 import { parseReceiptWithGemini } from '../../services/geminiService';
 import { useMerchantRulesStore } from '../../store/merchantRulesStore';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
-import {
-  getCategoryIcon,
-  POPULAR_CATEGORY_TEMPLATES,
-  POPULAR_INCOME_TEMPLATES,
-} from '../../utils/categoryIcons';
+import { getCategoryIcon, POPULAR_CATEGORY_TEMPLATES, POPULAR_INCOME_TEMPLATES } from '../../utils/categoryIcons';
 import { buildPersonLedgersFromLoans } from '../../utils/loans';
+import { isReservedTransferCategory, isCategoryExcludedFromSpending } from '../../utils/financeMath';
 
 interface AddTransactionScreenProps {
   navigation: any;
@@ -90,6 +88,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     accounts,
     categories,
     incomeCategories,
+    excludedSpendingCategories,
     transactions,
     loans,
     loanPayments,
@@ -98,16 +97,20 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     addTransactionOptimistic,
     addPaidByFriendExpenseOptimistic,
     payCreditCardBill,
+    transferBetweenAccounts,
     createLoan,
     isMonthLocked,
   } = useFinanceStore();
 
   const [isPaidByFriend, setIsPaidByFriend] = useState(false);
   const [friendPaidName, setFriendPaidName] = useState('');
+  const [excludeFromSpending, setExcludeFromSpending] = useState(false);
   const [showAddCategoryModal, setShowAddCategoryModal] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState('');
   const [billFromAccountId, setBillFromAccountId] = useState('');
   const [billToCardId, setBillToCardId] = useState('');
+  const [isTransferMode, setIsTransferMode] = useState(Boolean(route?.params?.prefillMode === 'transfer'));
+  const [transferToAccountId, setTransferToAccountId] = useState(route?.params?.prefillToAccountId || '');
 
   const friendSuggestions = useMemo(() => {
     const names = new Set<string>();
@@ -296,10 +299,10 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
 
   // Automatically add newly detected category if it doesn't exist
   React.useEffect(() => {
-    if (params?.prefillCategory && params.prefillCategory.trim() !== 'Credit Card Payment') {
+    if (params?.prefillCategory && !isReservedTransferCategory(params.prefillCategory)) {
       const targetList = params?.prefillType === 'income' ? incomeCategories : categories;
       const match = normalizeAndMatchCategory(params.prefillCategory, targetList);
-      if (match.isNew && match.category !== 'Credit Card Payment') {
+      if (match.isNew && !isReservedTransferCategory(match.category)) {
         if (params?.prefillType === 'income') {
           useFinanceStore.getState().addIncomeCategory(match.category);
         } else {
@@ -317,6 +320,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     if (!params) return;
 
     const paramSignature = JSON.stringify({
+      mode: params.prefillMode,
+      toAccountId: params.prefillToAccountId,
       amount: params.prefillAmount,
       note: params.prefillNote,
       category: params.prefillCategory,
@@ -376,9 +381,19 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       setPersonName(String(params.prefillPersonName));
     }
 
-    if (params.prefillType) {
+    if (params.prefillMode === 'transfer') {
+      setIsTransferMode(true);
+      setIsPaidByFriend(false);
+    } else if (params.prefillType) {
+      setIsTransferMode(false);
       setType(params.prefillType);
       setTypeTouched(false);
+    }
+
+    if (params.prefillToAccountId) {
+      setTransferToAccountId(params.prefillToAccountId);
+    } else if (params.prefillMode === 'transfer') {
+      setTransferToAccountId('');
     }
 
     if (params.prefillCategory) {
@@ -387,7 +402,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       } else {
         const targetList = params.prefillType === 'income' ? incomeCategories : categories;
         const match = normalizeAndMatchCategory(params.prefillCategory, targetList);
-        if (match.isNew && match.category !== 'Credit Card Payment') {
+        if (match.isNew && !isReservedTransferCategory(match.category)) {
           if (params.prefillType === 'income') {
             useFinanceStore.getState().addIncomeCategory(match.category);
           } else {
@@ -462,7 +477,16 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
   // Restore pending shared transaction or saved uncommitted draft on mount if params are absent
   useEffect(() => {
     // If route params were passed, they take precedence and draft is cleared above
-    if (params && (params.prefillAmount !== undefined || params.prefillNote || params.imageUri || params.prefillRawText)) {
+    if (
+      params &&
+      (params.prefillMode === 'transfer' ||
+        params.accountId ||
+        params.prefillToAccountId ||
+        params.prefillAmount !== undefined ||
+        params.prefillNote ||
+        params.imageUri ||
+        params.prefillRawText)
+    ) {
       return;
     }
 
@@ -504,6 +528,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             if (formDraft.note) setNote(formDraft.note);
             if (formDraft.personName) setPersonName(formDraft.personName);
             if (formDraft.type) setType(formDraft.type);
+            if (typeof formDraft.isTransferMode === 'boolean') setIsTransferMode(formDraft.isTransferMode);
+            if (formDraft.transferToAccountId) setTransferToAccountId(formDraft.transferToAccountId);
             if (formDraft.category) setCategory(formDraft.category);
             if (formDraft.selectedAccountId) setSelectedAccountId(formDraft.selectedAccountId);
             if (formDraft.date) setDate(formDraft.date);
@@ -532,6 +558,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         note,
         personName,
         type,
+        isTransferMode,
+        transferToAccountId,
         category,
         selectedAccountId,
         date,
@@ -550,6 +578,8 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     note,
     personName,
     type,
+    isTransferMode,
+    transferToAccountId,
     category,
     selectedAccountId,
     date,
@@ -662,7 +692,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         } else {
           const targetList = parsed.suggestedType === 'income' ? incomeCategories : categories;
           const match = normalizeAndMatchCategory(parsed.suggestedCategory, targetList);
-          if (match.isNew && match.category !== 'Credit Card Payment') {
+          if (match.isNew && !isReservedTransferCategory(match.category)) {
             if (parsed.suggestedType === 'income') {
               useFinanceStore.getState().addIncomeCategory(match.category);
             } else {
@@ -793,7 +823,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         } else {
           const targetList = parsed.suggested_type === 'income' ? incomeCategories : categories;
           const match = normalizeAndMatchCategory(parsed.suggested_category, targetList);
-          if (match.isNew && match.category !== 'Credit Card Payment') {
+          if (match.isNew && !isReservedTransferCategory(match.category)) {
             if (parsed.suggested_type === 'income') {
               useFinanceStore.getState().addIncomeCategory(match.category);
             } else {
@@ -858,11 +888,27 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     if (!selectedAccountCalibration?.hasUnloggedGap) return null;
     return projectCalibrationRemainingAfterTx({
       status: selectedAccountCalibration,
-      txType: type,
+      txType: isTransferMode ? 'expense' : type,
       amount: parsedTypedAmount,
-      isPaidByFriend: PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend,
+      isPaidByFriend: !isTransferMode && PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend,
     });
-  }, [selectedAccountCalibration, type, parsedTypedAmount, isPaidByFriend]);
+  }, [selectedAccountCalibration, isTransferMode, type, parsedTypedAmount, isPaidByFriend]);
+  const transferToAccount = useMemo(
+    () => accounts.find((a) => a.id === transferToAccountId),
+    [accounts, transferToAccountId]
+  );
+  const transferToCalibration = useMemo(
+    () => (transferToAccount ? getAccountCalibrationStatus(transferToAccount) : null),
+    [transferToAccount]
+  );
+  const projectedTransferToCalibration = useMemo(() => {
+    if (!isTransferMode || !transferToCalibration?.hasUnloggedGap) return null;
+    return projectCalibrationRemainingAfterTx({
+      status: transferToCalibration,
+      txType: 'income',
+      amount: parsedTypedAmount,
+    });
+  }, [isTransferMode, transferToCalibration, parsedTypedAmount]);
   const liquidAccounts = useMemo(
     () => accounts.filter((a) => a.type !== 'credit_card'),
     [accounts]
@@ -872,7 +918,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     [accounts]
   );
   const isCardBillPaymentMode =
-    category === 'Credit Card Payment' && (type === 'income' || type === 'expense');
+    !isTransferMode &&
+    category === 'Credit Card Payment' &&
+    (type === 'income' || type === 'expense');
 
   const handleDateChange = (event: DateTimePickerEvent, selectedDate?: Date) => {
     if (Platform.OS === 'android') {
@@ -954,7 +1002,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     if (newType === 'expense') {
       if (
         !category ||
-        category === 'Credit Card Payment' ||
+        isReservedTransferCategory(category) ||
         BORROW_CATEGORIES.includes(category) ||
         incomeCategories.includes(category)
       ) {
@@ -981,7 +1029,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       const add = (c?: string | null) => {
         if (!c) return;
         const clean = c.trim();
-        if (!clean || clean === 'Credit Card Payment' || clean.toLowerCase() === 'uncategorized') return;
+        if (!clean || isReservedTransferCategory(clean) || clean.toLowerCase() === 'uncategorized') return;
         const lower = clean.toLowerCase();
         if (!set.has(lower)) {
           set.add(lower);
@@ -994,7 +1042,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
       });
       list = res;
     } else if (type === 'income') {
-      list = incomeCategories.filter((c) => c.trim() !== 'Credit Card Payment');
+      list = incomeCategories.filter((c) => !isReservedTransferCategory(c));
     } else {
       list = BORROW_CATEGORIES;
     }
@@ -1017,8 +1065,12 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     setPersonName('');
     setFriendPaidName('');
     setIsPaidByFriend(false);
+    setExcludeFromSpending(false);
     setBillFromAccountId('');
     setBillToCardId('');
+    if (!stayForNext) {
+      setTransferToAccountId('');
+    }
     setAmountTouched(false);
     setNoteTouched(false);
     setCategoryTouched(false);
@@ -1048,6 +1100,53 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
     const numAmount = parseFloat(amount);
     if (isNaN(numAmount) || numAmount <= 0) {
       setFormError('Please enter a valid amount greater than 0');
+      return;
+    }
+
+    if (isTransferMode) {
+      if (!selectedAccountId) {
+        setFormError('Please select the source From account');
+        return;
+      }
+      if (!transferToAccountId) {
+        setFormError('Please select the destination To account');
+        return;
+      }
+      if (selectedAccountId === transferToAccountId) {
+        setFormError('Source and destination accounts must be different');
+        return;
+      }
+
+      const txMonth = date.substring(0, 7);
+      if (isMonthLocked(txMonth)) {
+        const lockStatus = getMonthLockStatus(txMonth);
+        const [yStr, mStr] = txMonth.split('-');
+        const d = new Date(parseInt(yStr, 10), parseInt(mStr, 10) - 1, 1);
+        const lockedName = d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+        setFormError(
+          lockStatus.isFullyClosed
+            ? `${lockedName} is permanently closed. Transfers cannot be logged to closed months.`
+            : `${lockedName} is currently locked. Unlock it first before logging transfers.`
+        );
+        return;
+      }
+
+      setFormError(null);
+      const res = await transferBetweenAccounts({
+        fromAccountId: selectedAccountId,
+        toAccountId: transferToAccountId,
+        amount: numAmount,
+        userId: user.id,
+        date,
+        note: note.trim() || undefined,
+        transactionTime,
+      });
+      if (!res.success) {
+        setFormError(res.error || 'Failed to record transfer');
+        return;
+      }
+
+      resetFormAfterSave(stayForNext);
       return;
     }
 
@@ -1151,6 +1250,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         note: note.trim() || null,
         date,
         friend_name: friendPaidName.trim(),
+        exclude_from_spending: excludeFromSpending,
       });
       if (!res.success) {
         Alert.alert('Expense Error', res.error || 'Failed to save friend-paid expense');
@@ -1182,6 +1282,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
         date,
         transaction_time: transactionTime,
         source,
+        exclude_from_spending: type === 'expense' ? excludeFromSpending : false,
       });
     }
 
@@ -1372,24 +1473,39 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                 { key: 'income', label: 'Income' },
                 { key: 'borrow_given', label: 'Lent' },
                 { key: 'borrow_taken', label: 'Borrowed' },
+                { key: 'transfer', label: 'Transfer' },
               ] as const
             ).map((item) => {
-              const active = type === item.key;
+              const active =
+                item.key === 'transfer'
+                  ? isTransferMode
+                  : !isTransferMode && type === item.key;
               return (
                 <TouchableOpacity
                   key={item.key}
                   onPress={() => {
-                    handleTypeChange(item.key);
+                    setFormError(null);
                     setTypeTouched(true);
+                    if (item.key === 'transfer') {
+                      setIsTransferMode(true);
+                      setIsPaidByFriend(false);
+                    } else {
+                      setIsTransferMode(false);
+                      handleTypeChange(item.key);
+                    }
                   }}
                   style={[styles.typeTab, active && styles.typeTabActive]}
                 >
                   <Text
+                    numberOfLines={1}
+                    adjustsFontSizeToFit
                     style={[
                       styles.typeTabText,
                       active && styles.typeTabTextActive,
                       active && item.key === 'expense' && { color: colors.alert },
-                      active && item.key === 'income' && { color: accent.hex },
+                      active && (item.key === 'income' || item.key === 'transfer') && {
+                        color: accent.hex,
+                      },
                     ]}
                   >
                     {item.label}
@@ -1420,9 +1536,11 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
           </View>
 
             {selectedAccountCalibration?.hasUnloggedGap &&
-              !(PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) && (
+              !(PAID_BY_FRIEND_ENABLED && !isTransferMode && type === 'expense' && isPaidByFriend) && (
                 <TouchableOpacity
+                  disabled={isTransferMode}
                   onPress={() => {
+                    if (isTransferMode) return;
                     const targetType = selectedAccountCalibration.recommendedTxType;
                     handleTypeChange(targetType);
                     setTypeTouched(true);
@@ -1485,7 +1603,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
           {/* 3. Account / Money Source Picker (Source to deduct from - Wrapping Grid) */}
           <View style={styles.section}>
             <Text style={styles.sectionLabel}>
-              {PAID_BY_FRIEND_ENABLED && isPaidByFriend
+              {isTransferMode
+                ? `TRANSFER FROM (SOURCE)${!selectedAccountId ? ' • Select source' : ''}`
+                : PAID_BY_FRIEND_ENABLED && isPaidByFriend
                 ? 'MONEY SOURCE (DEFAULT ACCOUNT TO SETTLE FROM)'
                 : `MONEY SOURCE (DEDUCT FROM)${!selectedAccountId ? ' • Select source' : ''}`}
             </Text>
@@ -1507,6 +1627,9 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                     onPress={() => {
                       setFormError(null);
                       setSelectedAccountId(acc.id);
+                      if (isTransferMode && transferToAccountId === acc.id) {
+                        setTransferToAccountId('');
+                      }
                     }}
                     activeOpacity={0.7}
                     style={[
@@ -1564,7 +1687,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                 );
               })}
 
-              {PAID_BY_FRIEND_ENABLED && type === 'expense' && (
+              {!isTransferMode && PAID_BY_FRIEND_ENABLED && type === 'expense' && (
                 <TouchableOpacity
                   key="paid_by_friend_source"
                   onPress={() => {
@@ -1630,7 +1753,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
               )}
             </View>
 
-            {PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend && (
+            {!isTransferMode && PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend && (
               <>
                 <View style={styles.friendBoxContainer}>
                   <Text style={styles.friendInputLabel}>WHO PAID FOR THIS?</Text>
@@ -1693,8 +1816,146 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             )}
           </View>
 
+          {/* Transfer Destination Picker */}
+          {isTransferMode && (
+            <View style={styles.section}>
+              <View style={styles.transferDestHeaderRow}>
+                <Text style={[styles.sectionLabel, { marginBottom: 0 }]}>
+                  TRANSFER TO (DESTINATION){!transferToAccountId ? ' • Select destination' : ''}
+                </Text>
+                {(selectedAccountId || transferToAccountId) && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      setFormError(null);
+                      const prevFrom = selectedAccountId;
+                      setSelectedAccountId(transferToAccountId);
+                      setTransferToAccountId(prevFrom);
+                    }}
+                    activeOpacity={0.7}
+                    style={[
+                      styles.transferSwapBtn,
+                      { borderColor: accent.hex + '55', backgroundColor: accent.hex + '12' },
+                    ]}
+                  >
+                    <Ionicons name="swap-vertical" size={12} color={accent.hex} />
+                    <Text style={[styles.transferSwapBtnText, { color: accent.hex }]}>Swap</Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+
+              <View style={styles.moneySourcesGrid}>
+                {accounts.map((acc) => {
+                  const isSameAsSource = effectiveAccountId === acc.id;
+                  const active = !isSameAsSource && transferToAccountId === acc.id;
+                  const isCard = acc.type === 'credit_card';
+                  const bal = getEffectiveAccountBalance(acc);
+                  const accCal = getAccountCalibrationStatus(acc);
+                  const balText = isCard
+                    ? bal < 0
+                      ? `₹${Math.abs(bal).toLocaleString('en-IN')} Due`
+                      : `₹0 Due`
+                    : `₹${bal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+
+                  return (
+                    <TouchableOpacity
+                      key={`to_${acc.id}`}
+                      disabled={isSameAsSource}
+                      onPress={() => {
+                        setFormError(null);
+                        setTransferToAccountId(acc.id);
+                      }}
+                      activeOpacity={0.7}
+                      style={[
+                        styles.sourceCard,
+                        isSameAsSource && { opacity: 0.42 },
+                        active && {
+                          borderColor: accent.hex,
+                          backgroundColor: accent.hex + '14',
+                        },
+                        accCal.hasUnloggedGap && !active && !isSameAsSource && {
+                          borderColor: colors.alert + '66',
+                        },
+                      ]}
+                    >
+                      <BankLogo account={acc} size={30} />
+
+                      <View style={styles.sourceTextCol}>
+                        <Text
+                          style={[
+                            styles.sourceName,
+                            active && { color: colors.textPrimary, fontWeight: '700' },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {acc.name}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.sourceBalance,
+                            TYPOGRAPHY.tabularText,
+                            active && { color: accent.hex, fontWeight: '600' },
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {isSameAsSource ? 'Selected as source' : balText}
+                        </Text>
+                        {!isSameAsSource && accCal.hasUnloggedGap && (
+                          <Text
+                            style={[styles.sourceGapMiniText, { color: colors.alert }]}
+                            numberOfLines={1}
+                          >
+                            ₹{accCal.unloggedAmount.toLocaleString('en-IN', { maximumFractionDigits: 0 })} to log
+                          </Text>
+                        )}
+                      </View>
+
+                      {active && (
+                        <Ionicons
+                          name="checkmark-circle"
+                          size={16}
+                          color={accent.hex}
+                          style={styles.sourceCheckIcon}
+                        />
+                      )}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              {projectedTransferToCalibration?.willCloseGap && transferToCalibration && (
+                <View
+                  style={[
+                    styles.friendInfoCallout,
+                    {
+                      borderColor: colors.success,
+                      backgroundColor: colors.successMuted,
+                    },
+                  ]}
+                >
+                  <Ionicons name="checkmark-circle" size={16} color={colors.success} style={{ marginTop: 1 }} />
+                  <Text style={[styles.friendInfoCalloutText, { color: colors.success, fontWeight: '700' }]}>
+                    Closes {transferToAccount?.name}&apos;s ₹
+                    {transferToCalibration.unloggedAmount.toLocaleString('en-IN', {
+                      maximumFractionDigits: 2,
+                    })}{' '}
+                    calibration gap ✓
+                  </Text>
+                </View>
+              )}
+
+              <View style={styles.friendInfoCallout}>
+                <Ionicons name="swap-horizontal-outline" size={16} color={accent.hex} style={{ marginTop: 1 }} />
+                <Text style={styles.friendInfoCalloutText}>
+                  {transferToAccount?.type === 'credit_card' && selectedAccount?.type !== 'credit_card'
+                    ? `Paying ${transferToAccount.name} logs as a Credit Card Bill settlement — updates card dues and balances without skewing Income or Spent.`
+                    : `Moves funds from ${selectedAccount?.name || 'source'} to ${transferToAccount?.name || 'destination'} without counting toward Income, Expenses, or Budgets.`}
+                </Text>
+              </View>
+            </View>
+          )}
+
           {/* If borrow, show Person Name input */}
-          {(type === 'borrow_given' || type === 'borrow_taken') && (
+          {!isTransferMode && (type === 'borrow_given' || type === 'borrow_taken') && (
             <View style={styles.section}>
               <Text style={styles.sectionLabel}>
                 {type === 'borrow_given' ? 'LENT TO (PERSON NAME) *' : 'BORROWED FROM (PERSON NAME) *'}
@@ -1780,6 +2041,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
           )}
 
           {/* 4. Category Selector */}
+          {!isTransferMode && (
           <View style={styles.section}>
             <Text style={styles.sectionLabel}>CATEGORY</Text>
             <View style={styles.categoriesGrid}>
@@ -1895,6 +2157,7 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
               </View>
             )}
           </View>
+          )}
 
           {/* 5. Date & Calendar Picker */}
           <View style={styles.section}>
@@ -2141,7 +2404,11 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
                   scrollViewRef.current?.scrollToEnd({ animated: true });
                 }, 120);
               }}
-              placeholder="e.g. Lunch with friends, Book purchase"
+              placeholder={
+                isTransferMode
+                  ? 'e.g. ATM withdrawal, UPI self transfer'
+                  : 'e.g. Lunch with friends, Book purchase'
+              }
               placeholderTextColor={colors.textMuted}
               mode="outlined"
               outlineColor={colors.border}
@@ -2151,16 +2418,48 @@ export const AddTransactionScreen: React.FC<AddTransactionScreenProps> = ({ navi
             />
           </View>
 
+          {!isTransferMode && !isCardBillPaymentMode && type === 'expense' && (
+            <View style={[styles.excludeCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <View style={{ flex: 1, paddingRight: 12 }}>
+                <Text style={[styles.excludeCardTitle, { color: colors.textPrimary }]}>
+                  Exclude from Spending Graph
+                </Text>
+                <Text style={[styles.excludeCardSub, { color: colors.textMuted }]}>
+                  {isCategoryExcludedFromSpending(category, excludedSpendingCategories)
+                    ? `"${category}" is already hidden from charts & monthly budget`
+                    : 'Keeps account balance & Net Worth accurate without skewing category charts or budget'}
+                </Text>
+              </View>
+              <Switch
+                value={
+                  isCategoryExcludedFromSpending(category, excludedSpendingCategories)
+                    ? true
+                    : excludeFromSpending
+                }
+                disabled={isCategoryExcludedFromSpending(category, excludedSpendingCategories)}
+                onValueChange={(val) => setExcludeFromSpending(val)}
+                trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                thumbColor={
+                  isCategoryExcludedFromSpending(category, excludedSpendingCategories) || excludeFromSpending
+                    ? accent.hex
+                    : colors.textMuted
+                }
+              />
+            </View>
+          )}
+
           {/* Submit Buttons */}
           <TactileButton
             onPress={() => handleSubmit({ stayForNext: false })}
             style={[styles.submitBtn, { backgroundColor: accent.hex }]}
           >
-            <Text style={styles.submitBtnText}>Save Transaction</Text>
+            <Text style={styles.submitBtnText}>
+              {isTransferMode ? 'Transfer Money' : 'Save Transaction'}
+            </Text>
           </TactileButton>
 
           {selectedAccountCalibration?.hasUnloggedGap &&
-            !(PAID_BY_FRIEND_ENABLED && type === 'expense' && isPaidByFriend) &&
+            !(PAID_BY_FRIEND_ENABLED && !isTransferMode && type === 'expense' && isPaidByFriend) &&
             !projectedCalibration?.willCloseGap && (
               <TouchableOpacity
                 onPress={() => handleSubmit({ stayForNext: true })}
@@ -2484,7 +2783,7 @@ function getStyles(colors: ThemeColors) {
     },
     typeTabText: {
       color: colors.textMuted,
-      fontSize: 12,
+      fontSize: 11.5,
       fontWeight: '600',
     },
     typeTabTextActive: {
@@ -2877,6 +3176,44 @@ function getStyles(colors: ThemeColors) {
     saveAndNextBtnText: {
       fontSize: 13,
       fontWeight: '700',
+    },
+    transferDestHeaderRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginBottom: SPACING.sm,
+    },
+    transferSwapBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      paddingHorizontal: 9,
+      paddingVertical: 4,
+      borderRadius: 10,
+      borderWidth: 1,
+    },
+    transferSwapBtnText: {
+      fontSize: 11,
+      fontWeight: '700',
+    },
+    excludeCard: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      borderWidth: 1,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 11,
+      marginBottom: SPACING.md,
+    },
+    excludeCardTitle: {
+      fontSize: 13,
+      fontWeight: '700',
+    },
+    excludeCardSub: {
+      fontSize: 11,
+      lineHeight: 15,
+      marginTop: 2,
     },
   });
 }

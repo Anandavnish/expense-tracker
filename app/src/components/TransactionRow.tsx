@@ -14,7 +14,10 @@ import { status as getLoanStatus } from '../utils/loans';
 import { formatTransactionDisplayTime } from '../utils/transactionSort';
 import {
   isCreditCardPaymentTx,
-  getCreditCardPaymentDisplayInfo,
+  isSelfTransferTx,
+  isInternalTransferTx,
+  getInternalTransferDisplayInfo,
+  isTxExcludedFromSpending,
 } from '../utils/financeMath';
 
 export interface TransactionRowProps {
@@ -51,6 +54,8 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   const { colors, accent } = useAppTheme();
 
   const accounts = useFinanceStore((s) => s.accounts);
+  const excludedSpendingCategories = useFinanceStore((s) => s.excludedSpendingCategories);
+  const excludedSpendingTxIds = useFinanceStore((s) => s.excludedSpendingTxIds);
   const account = accounts.find((a) => a.id === transaction.account_id);
   const pairedAccount = pairedTransaction?.account_id
     ? accounts.find((a) => a.id === pairedTransaction.account_id)
@@ -76,11 +81,20 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   const isBorrowTaken = transaction.type === 'borrow_taken';
   const isBorrowGiven = transaction.type === 'borrow_given';
   const isCreditCardPayment = isCreditCardPaymentTx(transaction);
-  const isCollapsedPair = Boolean(isCreditCardPayment && pairedTransaction);
+  const isSelfTransfer = isSelfTransferTx(transaction);
+  const isInternalTransfer = isInternalTransferTx(transaction);
+  const isExcludedFromChart =
+    transaction.type === 'expense' &&
+    !isInternalTransfer &&
+    isTxExcludedFromSpending(transaction, {
+      excludedCategories: excludedSpendingCategories,
+      excludedTxIds: excludedSpendingTxIds,
+    });
+  const isCollapsedPair = Boolean(isInternalTransfer && pairedTransaction);
   const pairInfo = React.useMemo(
     () =>
       isCollapsedPair
-        ? getCreditCardPaymentDisplayInfo(transaction, pairedTransaction, accounts)
+        ? getInternalTransferDisplayInfo(transaction, pairedTransaction, accounts)
         : null,
     [isCollapsedPair, transaction, pairedTransaction, accounts]
   );
@@ -88,9 +102,17 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
   let amountPrefix = '−';
   let amountColor = colors.textPrimary;
 
-  if (isCreditCardPayment) {
+  if (isCollapsedPair || isCreditCardPayment) {
     amountPrefix = '⇄ ';
     amountColor = colors.textSecondary;
+  } else if (isSelfTransfer) {
+    if (isIncome) {
+      amountPrefix = '+';
+      amountColor = colors.success;
+    } else {
+      amountPrefix = '−';
+      amountColor = colors.textPrimary;
+    }
   } else if (isIncome) {
     amountPrefix = '+';
     amountColor = colors.success;
@@ -281,6 +303,25 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
                 {displayTime}
               </Text>
             )}
+
+            {isExcludedFromChart && (
+              <View
+                style={[
+                  styles.accountBadge,
+                  { backgroundColor: colors.surfaceLight, borderColor: colors.border },
+                ]}
+              >
+                <Ionicons
+                  name="eye-off-outline"
+                  size={10}
+                  color={colors.textMuted}
+                  style={{ marginRight: 3 }}
+                />
+                <Text style={[styles.accountBadgeText, { color: colors.textMuted, fontSize: 10 }]}>
+                  Excluded
+                </Text>
+              </View>
+            )}
           </View>
         </View>
 
@@ -297,10 +338,10 @@ const TransactionRowComponent: React.FC<TransactionRowProps> = ({
             {amountPrefix}₹{formattedAmount}
           </Text>
 
-          {isCreditCardPayment ? (
+          {isInternalTransfer ? (
             <View style={[styles.typeBadge, { backgroundColor: `${accent.hex}15` }]}>
               <Text style={[styles.typeBadgeText, { color: accent.hex }]}>
-                CARD BILL
+                {isCreditCardPayment ? 'CARD BILL' : 'TRANSFER'}
               </Text>
             </View>
           ) : !isExpense ? (

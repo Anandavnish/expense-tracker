@@ -49,7 +49,7 @@ export function isSchemaColumnOrTableMissingError(err: any): boolean {
   );
 }
 
-const OPTIONAL_TX_COLUMNS = ['transaction_time', 'paid_by_friend', 'friend_name'] as const;
+const OPTIONAL_TX_COLUMNS = ['transaction_time', 'paid_by_friend', 'friend_name', 'exclude_from_spending'] as const;
 
 function stripUnsupportedTxColumnsFromError(
   supabase: SupabaseLikeClient,
@@ -108,6 +108,7 @@ export async function insertTransactionSafe(
     transaction_time?: string | null;
     paid_by_friend?: boolean | null;
     friend_name?: string | null;
+    exclude_from_spending?: boolean | null;
   }
 ) {
   const rawSource = txData.source || 'manual';
@@ -140,6 +141,12 @@ export async function insertTransactionSafe(
       payload.friend_name = txData.friend_name;
     }
   }
+  if (
+    txData.exclude_from_spending === true &&
+    !isSchemaCapabilityMissing(supabase, 'transactions.exclude_from_spending')
+  ) {
+    payload.exclude_from_spending = true;
+  }
 
   for (let attempt = 0; attempt < 4; attempt++) {
     const res = await supabase.from('transactions').insert({ ...payload }).select().single();
@@ -168,12 +175,16 @@ export async function updateTransactionSafe(
     'transaction_time',
     'paid_by_friend',
     'friend_name',
+    'exclude_from_spending',
   ];
   const payload: Record<string, any> = {};
   for (const field of allowedFields) {
     if (!(field in updates)) continue;
     if (
-      (field === 'transaction_time' || field === 'paid_by_friend' || field === 'friend_name') &&
+      (field === 'transaction_time' ||
+        field === 'paid_by_friend' ||
+        field === 'friend_name' ||
+        field === 'exclude_from_spending') &&
       isSchemaCapabilityMissing(supabase, `transactions.${field}`)
     ) {
       continue;

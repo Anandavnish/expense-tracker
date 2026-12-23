@@ -43,6 +43,7 @@ const FALLBACK_MODEL_CANDIDATES = [
   'gemini-3.1-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-flash-latest',
+  'gemini-2.5-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-pro',
 ];
@@ -206,7 +207,7 @@ export async function getSpendingOverviewWithGeminiWeb(
       body: { action: 'spending_overview', summary },
     });
     if (!error && data?.success && data?.data) {
-      return { success: true, data: cleanAndCapOverviewText(String(data.data), 120) };
+      return { success: true, data: cleanAndCapOverviewText(String(data.data), 50) };
     }
   } catch {
     // fallback to direct Gemini call
@@ -228,7 +229,7 @@ export async function getSpendingOverviewWithGeminiWeb(
   )}`;
   const directRes = await callGeminiDirect<string>(apiKey, prompt, undefined, false);
   if (directRes.success && directRes.data) {
-    return { success: true, data: cleanAndCapOverviewText(String(directRes.data), 120) };
+    return { success: true, data: cleanAndCapOverviewText(String(directRes.data), 50) };
   }
   return directRes;
 }

@@ -18,6 +18,7 @@ export type OfflineEntity =
   | 'loan'
   | 'borrow'
   | 'cc_payment'
+  | 'account_transfer'
   | 'loan_settlement';
 
 export type OfflineAction = 'create' | 'update' | 'delete';
@@ -114,6 +115,9 @@ const resolvePayloadIds = (
     'account_id',
     'creditCardId',
     'fromAccountId',
+    'toAccountId',
+    'fromTxId',
+    'toTxId',
     'linked_transaction_id',
     'loan_id',
     'id',
@@ -130,7 +134,7 @@ const resolvePayloadIds = (
 const executeQueueItem = async (
   item: OfflineQueueItem,
   tempIdMap: Record<string, string>
-): Promise<{ realRow?: Record<string, unknown> }> => {
+): Promise<{ realRow?: Record<string, unknown>; realToRow?: Record<string, unknown> }> => {
   const resolvedTargetId =
     item.targetId && tempIdMap[item.targetId] ? tempIdMap[item.targetId] : item.targetId;
   const payload = resolvePayloadIds(item.payload, tempIdMap);
@@ -205,6 +209,7 @@ const executeQueueItem = async (
           transaction_time: (payload.transaction_time as string | null | undefined) ?? null,
           paid_by_friend: payload.paid_by_friend === true ? true : undefined,
           friend_name: payload.paid_by_friend === true ? cleanFriend : undefined,
+          exclude_from_spending: payload.exclude_from_spending === true ? true : undefined,
         });
         if (error) throw error;
         if (payload.paid_by_friend === true && data?.id && !isSchemaCapabilityMissing(supabase, 'loans')) {
@@ -345,40 +350,96 @@ const executeQueueItem = async (
       return { realRow: data };
     }
 
-    case 'cc_payment': {
+    case 'cc_payment':
+    case 'account_transfer': {
+      const targetDestId = String(payload.toAccountId || payload.creditCardId || '');
+      const transferCategory = String(
+        payload.category ||
+          (item.entity === 'cc_payment' ? 'Credit Card Payment' : 'Self Transfer')
+      );
+      const isCardBill = transferCategory === 'Credit Card Payment';
+
+      if (item.action === 'update') {
+        const fromId = (payload.fromTxId as string | undefined) || resolvedTargetId;
+        const toId = payload.toTxId as string | undefined;
+        const promises: Promise<{ error: unknown }>[] = [];
+        if (fromId && !String(fromId).startsWith('temp_')) {
+          promises.push(
+            updateTransactionSafe(supabase, fromId, {
+              account_id: payload.fromAccountId,
+              amount: payload.amount,
+              category: transferCategory,
+              note: (payload.fromNote ?? payload.note ?? null) as string | null,
+              date: payload.date,
+            })
+          );
+        }
+        if (toId && !String(toId).startsWith('temp_')) {
+          promises.push(
+            updateTransactionSafe(supabase, toId, {
+              account_id: targetDestId,
+              amount: payload.amount,
+              category: transferCategory,
+              note: (payload.toNote ?? payload.note ?? null) as string | null,
+              date: payload.date,
+            })
+          );
+        }
+        const results = await Promise.all(promises);
+        for (const r of results) {
+          if (r?.error) throw r.error;
+        }
+        return {};
+      }
+
+      if (item.action === 'delete') {
+        const idsToDelete = [
+          (payload.fromTxId as string | undefined) || resolvedTargetId,
+          payload.toTxId as string | undefined,
+        ].filter((id): id is string => typeof id === 'string' && !id.startsWith('temp_'));
+        if (idsToDelete.length > 0) {
+          const { error } = await supabase.from('transactions').delete().in('id', idsToDelete);
+          if (error) throw error;
+        }
+        return {};
+      }
+
       const [expRes, incRes] = await Promise.all([
-        supabase
-          .from('transactions')
-          .insert({
-            user_id: payload.userId,
-            account_id: payload.fromAccountId,
-            type: 'expense',
-            amount: payload.amount,
-            category: 'Credit Card Payment',
-            note: payload.note || 'CC Bill Payment',
-            date: payload.date,
-            source: 'manual',
-          })
-          .select()
-          .single(),
-        supabase
-          .from('transactions')
-          .insert({
-            user_id: payload.userId,
-            account_id: payload.creditCardId,
-            type: 'income',
-            amount: payload.amount,
-            category: 'Credit Card Payment',
-            note: payload.note || 'Payment received',
-            date: payload.date,
-            source: 'manual',
-          })
-          .select()
-          .single(),
+        insertTransactionSafe(supabase, {
+          user_id: String(payload.userId),
+          account_id: String(payload.fromAccountId),
+          type: 'expense',
+          amount: Number(payload.amount),
+          category: transferCategory,
+          note: String(
+            payload.fromNote || payload.note || (isCardBill ? 'CC Bill Payment' : 'Self Transfer')
+          ),
+          date: String(payload.date),
+          source: 'manual',
+          transaction_time: (payload.transactionTime as string | null | undefined) ?? null,
+        }),
+        insertTransactionSafe(supabase, {
+          user_id: String(payload.userId),
+          account_id: targetDestId,
+          type: 'income',
+          amount: Number(payload.amount),
+          category: transferCategory,
+          note: String(
+            payload.toNote ||
+              payload.note ||
+              (isCardBill ? 'Payment received' : 'Transfer received')
+          ),
+          date: String(payload.date),
+          source: 'manual',
+          transaction_time: (payload.transactionTime as string | null | undefined) ?? null,
+        }),
       ]);
       if (expRes.error) throw expRes.error;
       if (incRes.error) throw incRes.error;
-      return {};
+      return {
+        realRow: expRes.data as Record<string, unknown>,
+        realToRow: incRes.data as Record<string, unknown>,
+      };
     }
 
     case 'borrow': {
@@ -423,12 +484,20 @@ export const useOfflineQueueStore = create<OfflineQueueState>((set, get) => ({
     const currentQueue = [...get().queue];
 
     if (item.action === 'update' && item.targetId) {
+      const isPairEntity = item.entity === 'account_transfer' || item.entity === 'cc_payment';
       const tempCreateIdx = currentQueue.findIndex(
-        (q) => q.entity === item.entity && q.action === 'create' && q.tempId === item.targetId
+        (q) =>
+          (q.entity === item.entity ||
+            (isPairEntity && (q.entity === 'account_transfer' || q.entity === 'cc_payment'))) &&
+          q.action === 'create' &&
+          (q.tempId === item.targetId ||
+            q.payload?.tempFromTxId === item.targetId ||
+            q.payload?.tempToTxId === item.targetId)
       );
       if (tempCreateIdx !== -1) {
         currentQueue[tempCreateIdx] = {
           ...currentQueue[tempCreateIdx],
+          entity: item.entity,
           payload: { ...currentQueue[tempCreateIdx].payload, ...item.payload },
         };
         set({ queue: currentQueue, activeUserId: userId });
@@ -438,17 +507,38 @@ export const useOfflineQueueStore = create<OfflineQueueState>((set, get) => ({
     }
 
     if (item.action === 'delete' && item.targetId) {
+      const isPairEntity = item.entity === 'account_transfer' || item.entity === 'cc_payment';
       const tempCreateIdx = currentQueue.findIndex(
-        (q) => q.entity === item.entity && q.action === 'create' && q.tempId === item.targetId
+        (q) =>
+          (q.entity === item.entity ||
+            (isPairEntity && (q.entity === 'account_transfer' || q.entity === 'cc_payment'))) &&
+          q.action === 'create' &&
+          (q.tempId === item.targetId ||
+            q.payload?.tempFromTxId === item.targetId ||
+            q.payload?.tempToTxId === item.targetId)
       );
       if (tempCreateIdx !== -1) {
-        const filtered = currentQueue.filter(
-          (q) =>
-            !(
-              q.entity === item.entity &&
-              (q.tempId === item.targetId || q.targetId === item.targetId)
-            )
+        const pairTarget = currentQueue[tempCreateIdx];
+        const pairIds = new Set(
+          [
+            item.targetId,
+            pairTarget.tempId,
+            pairTarget.payload?.tempFromTxId as string | undefined,
+            pairTarget.payload?.tempToTxId as string | undefined,
+          ].filter(Boolean)
         );
+        const filtered = currentQueue.filter((q) => {
+          if (q.id === pairTarget.id) return false;
+          if (
+            q.entity === item.entity ||
+            (isPairEntity && (q.entity === 'account_transfer' || q.entity === 'cc_payment'))
+          ) {
+            if ((q.tempId && pairIds.has(q.tempId)) || (q.targetId && pairIds.has(q.targetId))) {
+              return false;
+            }
+          }
+          return true;
+        });
         set({ queue: filtered, activeUserId: userId });
         persistQueue(userId, filtered, get().tempIdMap);
         return;
@@ -490,6 +580,16 @@ export const useOfflineQueueStore = create<OfflineQueueState>((set, get) => ({
           if (item.tempId && typeof result.realRow?.id === 'string') {
             nextTempIdMap[item.tempId] = result.realRow.id;
             callbacks?.onTempIdResolved?.(item.entity, item.tempId, result.realRow);
+          }
+          const tempFromTxId = item.payload?.tempFromTxId;
+          if (typeof tempFromTxId === 'string' && typeof result.realRow?.id === 'string') {
+            nextTempIdMap[tempFromTxId] = result.realRow.id;
+            callbacks?.onTempIdResolved?.(item.entity, tempFromTxId, result.realRow);
+          }
+          const tempToTxId = item.payload?.tempToTxId;
+          if (typeof tempToTxId === 'string' && typeof result.realToRow?.id === 'string') {
+            nextTempIdMap[tempToTxId] = result.realToRow.id;
+            callbacks?.onTempIdResolved?.(item.entity, tempToTxId, result.realToRow);
           }
           currentQueue = currentQueue.filter((q) => q.id !== item.id);
           syncedCount += 1;

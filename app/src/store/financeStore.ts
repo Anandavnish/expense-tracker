@@ -24,7 +24,6 @@ import { useOfflineQueueStore, isNetworkError } from './offlineQueueStore';
 import { useSettingsStore } from './settingsStore';
 import {
   formatLocalDate,
-  calculateOutstanding,
   toPaise,
   fromPaise,
   compareBorrowsVsLoansAudit,
@@ -46,11 +45,20 @@ import {
 import {
   DEFAULT_INCOME_CATEGORIES_LIST,
   mergeIncomeCategoriesWithDefaults,
-  isCreditCardPaymentTx,
-  findPairedCreditCardPayment,
+  SELF_TRANSFER_CATEGORY,
+  isInternalTransferTx,
+  isReservedTransferCategory,
+  findPairedInternalTransfer,
   getEffectiveAccountBalance,
   getAccountCalibrationStatus,
   projectCalibrationRemainingAfterTx,
+  recomputeBudgetSummariesWithFilters,
+  isTxExcludedFromSpending,
+  isTxManuallyExcludedFromSpending,
+  calculateNetWorth as computeNetWorthShared,
+  calculateHistoricalNetWorth as computeHistoricalNetWorthShared,
+  type SpendingExclusionFilter,
+  type NetWorthFilterOptions,
 } from '../utils/financeMath';
 
 export {
@@ -140,6 +148,15 @@ const stripCompletedCalibrations = (
     return acc;
   });
   return { accounts: nextAccounts, clearedIds };
+};
+
+const recomputeSummarySpentExcludingTransfers = (
+  summaries: BudgetSummary[],
+  transactions: Transaction[],
+  month: string,
+  filter?: SpendingExclusionFilter | null
+): BudgetSummary[] => {
+  return recomputeBudgetSummariesWithFilters(summaries, transactions, month, filter);
 };
 
 const persistClearedCalibrations = (
@@ -392,6 +409,25 @@ export const getDeletedIncomeCategoriesKey = (userId?: string | null) => {
   return `@finance_deleted_income_categories_${userId || 'default'}_v1`;
 };
 
+export const getSpendingAndNetWorthPrefsKey = (userId?: string | null) => {
+  return `@finance_spending_nw_prefs_${userId || 'default'}_v1`;
+};
+
+interface LocalSpendingAndNetWorthPrefs {
+  excludedSpendingCategories?: string[];
+  excludedSpendingTxIds?: string[];
+  netWorthExcludedAccountIds?: string[];
+  netWorthExcludeLent?: boolean;
+  netWorthExcludeBorrowed?: boolean;
+}
+
+const persistLocalSpendingAndNetWorthPrefs = (
+  userId: string | null | undefined,
+  prefs: LocalSpendingAndNetWorthPrefs
+) => {
+  AsyncStorage.setItem(getSpendingAndNetWorthPrefsKey(userId), JSON.stringify(prefs)).catch(() => {});
+};
+
 export const DEFAULT_STUDENT_CATEGORIES = [
   'Food',
   'Travel',
@@ -423,7 +459,7 @@ export const mergeCategoriesWithDefaults = (
     const clean = c.trim();
     if (
       !clean ||
-      clean === 'Credit Card Payment' ||
+      isReservedTransferCategory(clean) ||
       clean === 'Overall Budget' ||
       clean.toLowerCase() === 'uncategorized'
     ) {
@@ -509,45 +545,19 @@ export const calculateNetWorth = (
   borrows: Borrow[] = [],
   transactions?: Transaction[],
   loans?: Loan[],
-  loanPayments?: LoanPayment[]
+  loanPayments?: LoanPayment[],
+  netWorthFilter?: NetWorthFilterOptions | null
 ): number => {
-  const liquidAccounts = accounts.filter(
-    (a) => a.type === 'bank' || a.type === 'cash'
-  );
-  const liquidTotal = liquidAccounts.reduce(
-    (sum, a) => sum + getEffectiveAccountBalance(a),
-    0
-  );
-
-  let totalLent = 0;
-  let totalBorrowed = 0;
-
   const effectiveLoans = loans ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loans : []);
   const effectivePayments = loanPayments ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loanPayments : []);
-
-  if (effectiveLoans && effectiveLoans.length > 0) {
-    let lentPaise = 0;
-    let borrowedPaise = 0;
-    effectiveLoans.forEach((loan) => {
-      const out = calculateOutstanding(loan, effectivePayments);
-      const outPaise = toPaise(out);
-      if (loan.type === 'lent') {
-        lentPaise += outPaise;
-      } else {
-        borrowedPaise += outPaise;
-      }
-    });
-    totalLent = fromPaise(lentPaise);
-    totalBorrowed = fromPaise(borrowedPaise);
-  }
-
-  const creditAccounts = accounts.filter((a) => a.type === 'credit_card');
-  const totalCreditDebt = creditAccounts.reduce(
-    (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
-    0
+  return computeNetWorthShared(
+    accounts,
+    borrows,
+    transactions,
+    effectiveLoans,
+    effectivePayments,
+    netWorthFilter
   );
-
-  return liquidTotal + totalLent - totalBorrowed - totalCreditDebt;
 };
 
 export interface CreditCardCycleDues {
@@ -726,7 +736,7 @@ export const calculateCreditCardCycleDues = (
         unbilledNetSpend += amt;
       } else if (
         (tx.type === 'income' || tx.type === 'loan_repayment_received') &&
-        tx.category !== 'Credit Card Payment'
+        !isInternalTransferTx(tx)
       ) {
         unbilledNetSpend -= amt;
       }
@@ -972,45 +982,20 @@ export const calculateHistoricalNetWorth = (
   transactions: Transaction[] = [],
   month: string = getCurrentMonthString(),
   loans?: Loan[],
-  loanPayments?: LoanPayment[]
+  loanPayments?: LoanPayment[],
+  netWorthFilter?: NetWorthFilterOptions | null
 ): number => {
-  const currentMonth = getCurrentMonthString();
-  if (month > currentMonth) {
-    return 0;
-  }
-  if (month === currentMonth) {
-    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
-  }
-
-  const historicalAccounts = getHistoricalAccountBalances(accounts, transactions, month);
-  const activeLoans = getHistoricalBorrows([], transactions, month, loans, loanPayments);
-
-  const liquidAccounts = historicalAccounts.filter(
-    (a) => a.type === 'bank' || a.type === 'cash'
+  const effectiveLoans = loans ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loans : []);
+  const effectivePayments = loanPayments ?? (typeof useFinanceStore !== 'undefined' ? useFinanceStore.getState()?.loanPayments : []);
+  return computeHistoricalNetWorthShared(
+    accounts,
+    _borrows,
+    transactions,
+    month,
+    effectiveLoans,
+    effectivePayments,
+    netWorthFilter
   );
-  const liquidTotal = liquidAccounts.reduce(
-    (sum, a) => sum + Number(a.current_balance || 0),
-    0
-  );
-
-  let lentPaise = 0;
-  let borrowedPaise = 0;
-  activeLoans.forEach((l) => {
-    const amtPaise = toPaise(Number(l.amount || 0));
-    if (l.type === 'borrowed') {
-      borrowedPaise += amtPaise;
-    } else {
-      lentPaise += amtPaise;
-    }
-  });
-
-  const creditAccounts = historicalAccounts.filter((a) => a.type === 'credit_card');
-  const totalCreditDebt = creditAccounts.reduce(
-    (sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))),
-    0
-  );
-
-  return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
 };
 
 const sortAccountsByOrder = (accounts: Account[], orderIds: string[] | null): Account[] => {
@@ -1076,6 +1061,11 @@ interface FinanceState {
   selectedMonth: string; // 'YYYY-MM'
   categories: string[];
   incomeCategories: string[];
+  excludedSpendingCategories: string[];
+  excludedSpendingTxIds: string[];
+  netWorthExcludedAccountIds: string[];
+  netWorthExcludeLent: boolean;
+  netWorthExcludeBorrowed: boolean;
   currentUserId: string | null;
   isInitialLoading: boolean;
   inlineError: string | null;
@@ -1118,6 +1108,17 @@ interface FinanceState {
   removeIncomeCategory: (
     category: string
   ) => Promise<{ success: boolean; error?: string }>;
+
+  // Spending exclusion & Net Worth customization
+  toggleCategorySpendingVisibility: (category: string) => void;
+  setCategoryExcludedFromSpending: (category: string, excluded: boolean) => void;
+  setAccountIncludedInNetWorth: (accountId: string, included: boolean) => void;
+  setNetWorthFilter: (patch: {
+    excludedAccountIds?: string[];
+    excludeLent?: boolean;
+    excludeBorrowed?: boolean;
+  }) => void;
+  resetNetWorthFilters: () => void;
 
   // Optimistic mutations
   addTransactionOptimistic: (
@@ -1203,6 +1204,7 @@ interface FinanceState {
     date: string;
     account_id?: string | null;
     note?: string | null;
+    exclude_from_spending?: boolean;
   }) => Promise<{ success: boolean; error?: string }>;
 
   setBudgetOptimistic: (
@@ -1242,15 +1244,25 @@ interface FinanceState {
     newAccounts: Account[]
   ) => Promise<void>;
 
-  // Credit Card Bill Payment
+  // Internal Account Transfers & Credit Card Bill Payment
   payCreditCardBill: (
     creditCardId: string,
     fromAccountId: string,
     amount: number,
     userId: string,
     date?: string,
-    note?: string
+    note?: string,
+    transactionTime?: string | null
   ) => Promise<{ success: boolean; error?: string }>;
+  transferBetweenAccounts: (params: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    userId: string;
+    date?: string;
+    note?: string;
+    transactionTime?: string | null;
+  }) => Promise<{ success: boolean; error?: string }>;
   updateCreditCardPaymentPair: (params: {
     bankTxId: string;
     cardTxId: string;
@@ -1260,9 +1272,22 @@ interface FinanceState {
     date: string;
     note?: string | null;
   }) => Promise<{ success: boolean; error?: string }>;
+  updateTransferPair: (params: {
+    fromTxId: string;
+    toTxId: string;
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number;
+    date: string;
+    note?: string | null;
+  }) => Promise<{ success: boolean; error?: string }>;
   deleteCreditCardPaymentPair: (
     bankTxId: string,
     cardTxId: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  deleteTransferPair: (
+    fromTxId: string,
+    toTxId: string
   ) => Promise<{ success: boolean; error?: string }>;
 
   // Loans v2 Actions
@@ -1372,6 +1397,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   selectedMonth: getCurrentMonthString(), // 'YYYY-MM'
   categories: DEFAULT_STUDENT_CATEGORIES,
   incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
+  excludedSpendingCategories: [],
+  excludedSpendingTxIds: [],
+  netWorthExcludedAccountIds: [],
+  netWorthExcludeLent: false,
+  netWorthExcludeBorrowed: false,
   currentUserId: null,
   isInitialLoading: true,
   inlineError: null,
@@ -1514,9 +1544,19 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         }
       }
 
+      const currentState = get();
+      const spendingFilter: SpendingExclusionFilter = {
+        excludedCategories: currentState.excludedSpendingCategories,
+        excludedTxIds: currentState.excludedSpendingTxIds,
+      };
       set({
         budgets: loadedBudgets,
-        budgetSummaries: loadedSummaries,
+        budgetSummaries: recomputeSummarySpentExcludingTransfers(
+          loadedSummaries,
+          currentState.transactions,
+          month,
+          spendingFilter
+        ),
       });
     } catch (err: any) {
       set({ inlineError: `Failed to load data for ${month}: ${err.message}` });
@@ -1533,14 +1573,41 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       set({ currentUserId: effectiveUserId });
       useOfflineQueueStore.getState().loadQueue(effectiveUserId).catch(() => {});
 
-      const [cached, cachedCats, cachedOrder, cachedDeleted, cachedIncomeCats, cachedDeletedIncome] = await Promise.all([
+      const [
+        cached,
+        cachedCats,
+        cachedOrder,
+        cachedDeleted,
+        cachedIncomeCats,
+        cachedDeletedIncome,
+        cachedSpendingNwRaw,
+      ] = await Promise.all([
         AsyncStorage.getItem(getStorageKey(effectiveUserId)),
         AsyncStorage.getItem(getCategoriesKey(effectiveUserId)),
         AsyncStorage.getItem(getAccountOrderKey(effectiveUserId)),
         AsyncStorage.getItem(getDeletedCategoriesKey(effectiveUserId)),
         AsyncStorage.getItem(getIncomeCategoriesKey(effectiveUserId)),
         AsyncStorage.getItem(getDeletedIncomeCategoriesKey(effectiveUserId)),
+        AsyncStorage.getItem(getSpendingAndNetWorthPrefsKey(effectiveUserId)),
       ]);
+
+      let localPrefs: LocalSpendingAndNetWorthPrefs = {};
+      if (cachedSpendingNwRaw) {
+        try {
+          localPrefs = JSON.parse(cachedSpendingNwRaw) || {};
+        } catch {}
+      }
+      const excludedSpendingCategories = Array.isArray(localPrefs.excludedSpendingCategories)
+        ? localPrefs.excludedSpendingCategories
+        : [];
+      const excludedSpendingTxIds = Array.isArray(localPrefs.excludedSpendingTxIds)
+        ? localPrefs.excludedSpendingTxIds
+        : [];
+      const netWorthExcludedAccountIds = Array.isArray(localPrefs.netWorthExcludedAccountIds)
+        ? localPrefs.netWorthExcludedAccountIds
+        : [];
+      const netWorthExcludeLent = Boolean(localPrefs.netWorthExcludeLent);
+      const netWorthExcludeBorrowed = Boolean(localPrefs.netWorthExcludeBorrowed);
 
       let parsedCustomCats: string[] | null = null;
       if (cachedCats) {
@@ -1636,9 +1703,22 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           loanPayments,
           monthlySnapshots,
           budgets,
-          budgetSummaries: parsed.budgetSummaries || [],
+          budgetSummaries: recomputeSummarySpentExcludingTransfers(
+            parsed.budgetSummaries || [],
+            transactions,
+            getCurrentMonthString(),
+            {
+              excludedCategories: excludedSpendingCategories,
+              excludedTxIds: excludedSpendingTxIds,
+            }
+          ),
           categories,
           incomeCategories,
+          excludedSpendingCategories,
+          excludedSpendingTxIds,
+          netWorthExcludedAccountIds,
+          netWorthExcludeLent,
+          netWorthExcludeBorrowed,
           selectedMonth: getCurrentMonthString(),
           isInitialLoading: false,
         });
@@ -1668,6 +1748,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           budgetSummaries: [],
           categories,
           incomeCategories,
+          excludedSpendingCategories,
+          excludedSpendingTxIds,
+          netWorthExcludedAccountIds,
+          netWorthExcludeLent,
+          netWorthExcludeBorrowed,
           selectedMonth: getCurrentMonthString(),
           isInitialLoading: false,
         });
@@ -1688,7 +1773,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
   addCategory: (category: string) => {
     const trimmed = category.trim();
-    if (!trimmed) return;
+    if (!trimmed || isReservedTransferCategory(trimmed)) return;
     const current = get().categories;
     if (current.some((c) => c.toLowerCase() === trimmed.toLowerCase())) return;
     const updated = [...current, trimmed];
@@ -1715,6 +1800,9 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   updateCategory: async (oldCategory: string, newCategory: string) => {
     const trimmed = newCategory.trim();
     if (!trimmed || trimmed.toLowerCase() === oldCategory.toLowerCase()) return { success: true };
+    if (isReservedTransferCategory(trimmed)) {
+      return { success: false, error: `${trimmed} is a reserved transfer category` };
+    }
 
     const state = get();
     const current = state.categories;
@@ -1761,18 +1849,41 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return s;
     });
 
+    const updatedExcludedCategories = state.excludedSpendingCategories.map((c) =>
+      c.toLowerCase() === oldCategory.toLowerCase() ? trimmed : c
+    );
+
     set({
       categories: updatedCategories,
+      excludedSpendingCategories: updatedExcludedCategories,
       transactions: updatedTransactions,
       budgets: updatedBudgets,
-      budgetSummaries: updatedSummaries,
+      budgetSummaries: recomputeSummarySpentExcludingTransfers(
+        updatedSummaries,
+        updatedTransactions,
+        state.selectedMonth,
+        {
+          excludedCategories: updatedExcludedCategories,
+          excludedTxIds: state.excludedSpendingTxIds,
+        }
+      ),
     });
 
     const userId = state.currentUserId;
     persistFinanceCache(get());
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: updatedExcludedCategories,
+      excludedSpendingTxIds: get().excludedSpendingTxIds,
+      netWorthExcludedAccountIds: get().netWorthExcludedAccountIds,
+      netWorthExcludeLent: get().netWorthExcludeLent,
+      netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+    });
     AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
     if (userId && !isGuestUser(userId)) {
-      patchProfilePreferencesSafe(supabase, userId, { categories: updatedCategories }).catch(() => {});
+      patchProfilePreferencesSafe(supabase, userId, {
+        categories: updatedCategories,
+        excluded_spending_categories: updatedExcludedCategories,
+      }).catch(() => {});
     }
 
     // Remove oldCategory from deleted blacklist if it was there
@@ -1837,13 +1948,40 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
   resetCategoriesToDefault: () => {
     const defaults = [...DEFAULT_STUDENT_CATEGORIES];
-    set({ categories: defaults });
+    const defaultSet = new Set(defaults.map((d) => d.toLowerCase()));
+    const nextExcluded = get().excludedSpendingCategories.filter((c) =>
+      defaultSet.has(c.trim().toLowerCase())
+    );
+    set((state) => ({
+      categories: defaults,
+      excludedSpendingCategories: nextExcluded,
+      budgetSummaries: recomputeSummarySpentExcludingTransfers(
+        state.budgetSummaries,
+        state.transactions,
+        state.selectedMonth,
+        {
+          excludedCategories: nextExcluded,
+          excludedTxIds: state.excludedSpendingTxIds,
+        }
+      ),
+    }));
     const userId = get().currentUserId;
     AsyncStorage.removeItem(getCategoriesKey(userId)).catch(() => {});
     AsyncStorage.removeItem(getDeletedCategoriesKey(userId)).catch(() => {});
     persistFinanceCache(get());
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: nextExcluded,
+      excludedSpendingTxIds: get().excludedSpendingTxIds,
+      netWorthExcludedAccountIds: get().netWorthExcludedAccountIds,
+      netWorthExcludeLent: get().netWorthExcludeLent,
+      netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+    });
     if (userId && !isGuestUser(userId)) {
-      patchProfilePreferencesSafe(supabase, userId, { categories: defaults, deleted_categories: [] }).catch(() => {});
+      patchProfilePreferencesSafe(supabase, userId, {
+        categories: defaults,
+        deleted_categories: [],
+        excluded_spending_categories: nextExcluded,
+      }).catch(() => {});
     }
   },
 
@@ -1915,20 +2053,43 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return true;
     });
 
+    const updatedExcludedCategories = state.excludedSpendingCategories.filter(
+      (c) => c.toLowerCase() !== cleanTarget.toLowerCase()
+    );
+
     // 4. Update state optimistically
     set({
       categories: updatedCategories,
+      excludedSpendingCategories: updatedExcludedCategories,
       transactions: updatedTransactions,
       budgets: updatedBudgets,
-      budgetSummaries: updatedSummaries,
+      budgetSummaries: recomputeSummarySpentExcludingTransfers(
+        updatedSummaries,
+        updatedTransactions,
+        state.selectedMonth,
+        {
+          excludedCategories: updatedExcludedCategories,
+          excludedTxIds: state.excludedSpendingTxIds,
+        }
+      ),
     });
 
     // 5. Persist to cache & storage
     const userId = state.currentUserId;
     persistFinanceCache(get());
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: updatedExcludedCategories,
+      excludedSpendingTxIds: get().excludedSpendingTxIds,
+      netWorthExcludedAccountIds: get().netWorthExcludedAccountIds,
+      netWorthExcludeLent: get().netWorthExcludeLent,
+      netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+    });
     AsyncStorage.setItem(getCategoriesKey(userId), JSON.stringify(updatedCategories)).catch(() => {});
     if (userId && !isGuestUser(userId)) {
-      patchProfilePreferencesSafe(supabase, userId, { categories: updatedCategories }).catch(() => {});
+      patchProfilePreferencesSafe(supabase, userId, {
+        categories: updatedCategories,
+        excluded_spending_categories: updatedExcludedCategories,
+      }).catch(() => {});
     }
 
     // Record in deleted categories blacklist
@@ -1985,7 +2146,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
   addIncomeCategory: (category: string) => {
     const trimmed = category.trim();
-    if (!trimmed || trimmed.toLowerCase() === 'credit card payment') return;
+    if (!trimmed || isReservedTransferCategory(trimmed)) return;
     const current = get().incomeCategories;
     if (current.some((c) => c.toLowerCase() === trimmed.toLowerCase())) return;
     const updated = [...current, trimmed];
@@ -2014,8 +2175,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   updateIncomeCategory: async (oldCategory: string, newCategory: string) => {
     const trimmed = newCategory.trim();
     if (!trimmed || trimmed.toLowerCase() === oldCategory.toLowerCase()) return { success: true };
-    if (trimmed.toLowerCase() === 'credit card payment') {
-      return { success: false, error: 'Credit Card Payment is a reserved transfer category' };
+    if (isReservedTransferCategory(trimmed)) {
+      return { success: false, error: `${trimmed} is a reserved transfer category` };
     }
 
     const state = get();
@@ -2106,6 +2267,127 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         deleted_income_categories: [],
       }).catch(() => {});
     }
+  },
+
+  toggleCategorySpendingVisibility: (category: string) => {
+    const clean = category.trim();
+    if (!clean || isReservedTransferCategory(clean)) return;
+    const state = get();
+    const exists = state.excludedSpendingCategories.some(
+      (c) => c.trim().toLowerCase() === clean.toLowerCase()
+    );
+    const nextExcluded = exists
+      ? state.excludedSpendingCategories.filter(
+          (c) => c.trim().toLowerCase() !== clean.toLowerCase()
+        )
+      : [...state.excludedSpendingCategories, clean];
+
+    set({
+      excludedSpendingCategories: nextExcluded,
+      budgetSummaries: recomputeSummarySpentExcludingTransfers(
+        state.budgetSummaries,
+        state.transactions,
+        state.selectedMonth,
+        {
+          excludedCategories: nextExcluded,
+          excludedTxIds: state.excludedSpendingTxIds,
+        }
+      ),
+    });
+
+    const userId = state.currentUserId;
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: nextExcluded,
+      excludedSpendingTxIds: state.excludedSpendingTxIds,
+      netWorthExcludedAccountIds: state.netWorthExcludedAccountIds,
+      netWorthExcludeLent: state.netWorthExcludeLent,
+      netWorthExcludeBorrowed: state.netWorthExcludeBorrowed,
+    });
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, {
+        excluded_spending_categories: nextExcluded,
+      }).catch(() => {});
+    }
+  },
+
+  setCategoryExcludedFromSpending: (category: string, excluded: boolean) => {
+    const clean = category.trim();
+    if (!clean || isReservedTransferCategory(clean)) return;
+    const state = get();
+    const currentlyExcluded = state.excludedSpendingCategories.some(
+      (c) => c.trim().toLowerCase() === clean.toLowerCase()
+    );
+    if (currentlyExcluded === excluded) return;
+    get().toggleCategorySpendingVisibility(clean);
+  },
+
+  setAccountIncludedInNetWorth: (accountId: string, included: boolean) => {
+    const state = get();
+    const currentExcluded = state.netWorthExcludedAccountIds;
+    const hasId = currentExcluded.includes(accountId);
+    let nextExcluded = currentExcluded;
+    if (included && hasId) {
+      nextExcluded = currentExcluded.filter((id) => id !== accountId);
+    } else if (!included && !hasId) {
+      nextExcluded = [...currentExcluded, accountId];
+    } else {
+      return;
+    }
+    set({ netWorthExcludedAccountIds: nextExcluded });
+    const userId = state.currentUserId;
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: state.excludedSpendingCategories,
+      excludedSpendingTxIds: state.excludedSpendingTxIds,
+      netWorthExcludedAccountIds: nextExcluded,
+      netWorthExcludeLent: state.netWorthExcludeLent,
+      netWorthExcludeBorrowed: state.netWorthExcludeBorrowed,
+    });
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, {
+        net_worth_excluded_account_ids: nextExcluded,
+      }).catch(() => {});
+    }
+  },
+
+  setNetWorthFilter: (patch) => {
+    const state = get();
+    const nextExcludedAccountIds =
+      patch.excludedAccountIds !== undefined
+        ? patch.excludedAccountIds
+        : state.netWorthExcludedAccountIds;
+    const nextExcludeLent =
+      patch.excludeLent !== undefined ? patch.excludeLent : state.netWorthExcludeLent;
+    const nextExcludeBorrowed =
+      patch.excludeBorrowed !== undefined ? patch.excludeBorrowed : state.netWorthExcludeBorrowed;
+
+    set({
+      netWorthExcludedAccountIds: nextExcludedAccountIds,
+      netWorthExcludeLent: nextExcludeLent,
+      netWorthExcludeBorrowed: nextExcludeBorrowed,
+    });
+    const userId = state.currentUserId;
+    persistLocalSpendingAndNetWorthPrefs(userId, {
+      excludedSpendingCategories: state.excludedSpendingCategories,
+      excludedSpendingTxIds: state.excludedSpendingTxIds,
+      netWorthExcludedAccountIds: nextExcludedAccountIds,
+      netWorthExcludeLent: nextExcludeLent,
+      netWorthExcludeBorrowed: nextExcludeBorrowed,
+    });
+    if (userId && !isGuestUser(userId)) {
+      patchProfilePreferencesSafe(supabase, userId, {
+        net_worth_excluded_account_ids: nextExcludedAccountIds,
+        net_worth_exclude_lent: nextExcludeLent,
+        net_worth_exclude_borrowed: nextExcludeBorrowed,
+      }).catch(() => {});
+    }
+  },
+
+  resetNetWorthFilters: () => {
+    get().setNetWorthFilter({
+      excludedAccountIds: [],
+      excludeLent: false,
+      excludeBorrowed: false,
+    });
   },
 
   removeIncomeCategory: async (category: string) => {
@@ -2217,6 +2499,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         cachedDeleted,
         cachedIncomeCats,
         cachedDeletedIncome,
+        cachedSpendingNwRaw,
         profilePrefs,
         remoteAiOverviews,
       ] = await Promise.all([
@@ -2271,9 +2554,40 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         AsyncStorage.getItem(getDeletedCategoriesKey(userId)),
         AsyncStorage.getItem(getIncomeCategoriesKey(userId)),
         AsyncStorage.getItem(getDeletedIncomeCategoriesKey(userId)),
+        AsyncStorage.getItem(getSpendingAndNetWorthPrefsKey(userId)),
         fetchProfilePreferencesSafe(supabase, userId),
         fetchAiOverviewsSafe(supabase, userId),
       ]);
+
+      let localSpendingNwPrefs: LocalSpendingAndNetWorthPrefs = {};
+      if (cachedSpendingNwRaw) {
+        try {
+          localSpendingNwPrefs = JSON.parse(cachedSpendingNwRaw) || {};
+        } catch {}
+      }
+      const excludedSpendingCategories = Array.isArray(profilePrefs?.excluded_spending_categories)
+        ? profilePrefs.excluded_spending_categories
+        : Array.isArray(localSpendingNwPrefs.excludedSpendingCategories)
+        ? localSpendingNwPrefs.excludedSpendingCategories
+        : [];
+      const excludedSpendingTxIds = Array.isArray(profilePrefs?.excluded_spending_tx_ids)
+        ? profilePrefs.excluded_spending_tx_ids
+        : Array.isArray(localSpendingNwPrefs.excludedSpendingTxIds)
+        ? localSpendingNwPrefs.excludedSpendingTxIds
+        : [];
+      const netWorthExcludedAccountIds = Array.isArray(profilePrefs?.net_worth_excluded_account_ids)
+        ? profilePrefs.net_worth_excluded_account_ids
+        : Array.isArray(localSpendingNwPrefs.netWorthExcludedAccountIds)
+        ? localSpendingNwPrefs.netWorthExcludedAccountIds
+        : [];
+      const netWorthExcludeLent =
+        typeof profilePrefs?.net_worth_exclude_lent === 'boolean'
+          ? profilePrefs.net_worth_exclude_lent
+          : Boolean(localSpendingNwPrefs.netWorthExcludeLent);
+      const netWorthExcludeBorrowed =
+        typeof profilePrefs?.net_worth_exclude_borrowed === 'boolean'
+          ? profilePrefs.net_worth_exclude_borrowed
+          : Boolean(localSpendingNwPrefs.netWorthExcludeBorrowed);
 
       let orderIds: string[] | null = null;
       if (profilePrefs?.account_order && Array.isArray(profilePrefs.account_order)) {
@@ -2341,7 +2655,13 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const loans = (!loansRes.error && (loansRes.data as Loan[])) || [];
       const loanPayments = (!paymentsRes.error && (paymentsRes.data as LoanPayment[])) || [];
       await loadTransactionTimeMeta(userId);
-      const transactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
+      const excludedTxIdSet = new Set(excludedSpendingTxIds);
+      const hydratedTransactions = hydrateTransactions(rawTransactions, borrows, loans, loanPayments);
+      const transactions = hydratedTransactions.map((tx) =>
+        tx.exclude_from_spending || excludedTxIdSet.has(tx.id)
+          ? { ...tx, exclude_from_spending: true }
+          : tx
+      );
       let budgets = (budgetsRes.data as Budget[]) || [];
       let budgetSummaries = (summaryRes.data as BudgetSummary[]) || [];
 
@@ -2417,13 +2737,34 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         loanPayments,
         monthlySnapshots,
         budgets,
-        budgetSummaries,
+        budgetSummaries: recomputeSummarySpentExcludingTransfers(
+          budgetSummaries,
+          transactions,
+          month,
+          {
+            excludedCategories: excludedSpendingCategories,
+            excludedTxIds: excludedSpendingTxIds,
+          }
+        ),
         categories,
         incomeCategories,
+        excludedSpendingCategories,
+        excludedSpendingTxIds,
+        netWorthExcludedAccountIds,
+        netWorthExcludeLent,
+        netWorthExcludeBorrowed,
         aiOverviews: { ...get().aiOverviews, ...(remoteAiOverviews || {}) },
         isInitialLoading: false,
         syncStatus: 'synced',
         lastSyncedAt: new Date().toISOString(),
+      });
+
+      persistLocalSpendingAndNetWorthPrefs(userId, {
+        excludedSpendingCategories,
+        excludedSpendingTxIds,
+        netWorthExcludedAccountIds,
+        netWorthExcludeLent,
+        netWorthExcludeBorrowed,
       });
 
       if (initialClearedIds.length > 0) {
@@ -2582,7 +2923,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         async (payload) => {
           const current = get().transactions;
           if (payload.eventType === 'INSERT') {
-            const newTx = payload.new as Transaction;
+            const rawNewTx = payload.new as Transaction;
+            const exSet = new Set(get().excludedSpendingTxIds);
+            const newTx: Transaction =
+              rawNewTx.exclude_from_spending || exSet.has(rawNewTx.id)
+                ? { ...rawNewTx, exclude_from_spending: true }
+                : rawNewTx;
             const exists = current.some((t) => t.id === newTx.id);
             if (!exists) {
               const tempMatch = current.find(
@@ -2604,7 +2950,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
               }
             }
           } else if (payload.eventType === 'UPDATE') {
-            const updatedTx = payload.new as Transaction;
+            const rawUpdatedTx = payload.new as Transaction;
+            const exSet = new Set(get().excludedSpendingTxIds);
+            const updatedTx: Transaction =
+              rawUpdatedTx.exclude_from_spending || exSet.has(rawUpdatedTx.id)
+                ? { ...rawUpdatedTx, exclude_from_spending: true }
+                : rawUpdatedTx;
             set({
               transactions: current.map((t) => (t.id === updatedTx.id ? updatedTx : t)),
             });
@@ -2620,7 +2971,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             .eq('user_id', userId)
             .eq('month', month);
           if (data) {
-            set({ budgetSummaries: data as BudgetSummary[] });
+            const st = get();
+            set({
+              budgetSummaries: recomputeSummarySpentExcludingTransfers(
+                data as BudgetSummary[],
+                st.transactions,
+                month,
+                {
+                  excludedCategories: st.excludedSpendingCategories,
+                  excludedTxIds: st.excludedSpendingTxIds,
+                }
+              ),
+            });
           }
         }
       )
@@ -2706,7 +3068,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
             .eq('user_id', userId)
             .eq('month', month);
           if (data) {
-            set({ budgetSummaries: data as BudgetSummary[] });
+            const st = get();
+            set({
+              budgetSummaries: recomputeSummarySpentExcludingTransfers(
+                data as BudgetSummary[],
+                st.transactions,
+                month,
+                {
+                  excludedCategories: st.excludedSpendingCategories,
+                  excludedTxIds: st.excludedSpendingTxIds,
+                }
+              ),
+            });
           }
         }
       )
@@ -2783,6 +3156,62 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
               });
               const { accounts: reconciled } = stripCompletedCalibrations(mapped);
               return { accounts: reconciled };
+            });
+          }
+          if (
+            Array.isArray(prefs.excluded_spending_categories) ||
+            Array.isArray(prefs.excluded_spending_tx_ids) ||
+            Array.isArray(prefs.net_worth_excluded_account_ids) ||
+            typeof prefs.net_worth_exclude_lent === 'boolean' ||
+            typeof prefs.net_worth_exclude_borrowed === 'boolean'
+          ) {
+            set((state) => {
+              const nextExcludedCats = Array.isArray(prefs.excluded_spending_categories)
+                ? prefs.excluded_spending_categories
+                : state.excludedSpendingCategories;
+              const nextExcludedTxIds = Array.isArray(prefs.excluded_spending_tx_ids)
+                ? prefs.excluded_spending_tx_ids
+                : state.excludedSpendingTxIds;
+              const nextNwAccounts = Array.isArray(prefs.net_worth_excluded_account_ids)
+                ? prefs.net_worth_excluded_account_ids
+                : state.netWorthExcludedAccountIds;
+              const nextNwLent =
+                typeof prefs.net_worth_exclude_lent === 'boolean'
+                  ? prefs.net_worth_exclude_lent
+                  : state.netWorthExcludeLent;
+              const nextNwBorrowed =
+                typeof prefs.net_worth_exclude_borrowed === 'boolean'
+                  ? prefs.net_worth_exclude_borrowed
+                  : state.netWorthExcludeBorrowed;
+              const exIdSet = new Set(nextExcludedTxIds);
+              const nextTransactions = state.transactions.map((tx) => ({
+                ...tx,
+                exclude_from_spending: Boolean(tx.exclude_from_spending) || exIdSet.has(tx.id),
+              }));
+              persistLocalSpendingAndNetWorthPrefs(userId, {
+                excludedSpendingCategories: nextExcludedCats,
+                excludedSpendingTxIds: nextExcludedTxIds,
+                netWorthExcludedAccountIds: nextNwAccounts,
+                netWorthExcludeLent: nextNwLent,
+                netWorthExcludeBorrowed: nextNwBorrowed,
+              });
+              return {
+                excludedSpendingCategories: nextExcludedCats,
+                excludedSpendingTxIds: nextExcludedTxIds,
+                netWorthExcludedAccountIds: nextNwAccounts,
+                netWorthExcludeLent: nextNwLent,
+                netWorthExcludeBorrowed: nextNwBorrowed,
+                transactions: nextTransactions,
+                budgetSummaries: recomputeSummarySpentExcludingTransfers(
+                  state.budgetSummaries,
+                  nextTransactions,
+                  state.selectedMonth,
+                  {
+                    excludedCategories: nextExcludedCats,
+                    excludedTxIds: nextExcludedTxIds,
+                  }
+                ),
+              };
             });
           }
           persistFinanceCache(get());
@@ -2870,27 +3299,20 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const { accounts: reconciledAccounts, clearedIds } =
       stripCompletedCalibrations(updatedAccounts);
 
-    const updatedSummaries = prevSummaries.map((bs) => {
-      if (txData.type === 'expense') {
-        const matchesCategory = bs.category === txData.category || bs.category === null;
-        if (matchesCategory) {
-          const newSpent = Number(bs.spent) + Number(txData.amount);
-          const newRemaining = Number(bs.monthly_limit) - newSpent;
-          const newPct =
-            bs.monthly_limit > 0 ? Math.round((newSpent / Number(bs.monthly_limit)) * 100) : 0;
-          return {
-            ...bs,
-            spent: newSpent,
-            remaining: newRemaining,
-            spent_percentage: newPct,
-          };
-        }
+    const state = get();
+    const updatedTransactionsForNew = sortTransactionsNewestFirst([optimisticTx, ...prevTransactions]);
+    const updatedSummaries = recomputeSummarySpentExcludingTransfers(
+      prevSummaries,
+      updatedTransactionsForNew,
+      state.selectedMonth,
+      {
+        excludedCategories: state.excludedSpendingCategories,
+        excludedTxIds: state.excludedSpendingTxIds,
       }
-      return bs;
-    });
+    );
 
     set({
-      transactions: sortTransactionsNewestFirst([optimisticTx, ...prevTransactions]),
+      transactions: updatedTransactionsForNew,
       accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       inlineError: null,
@@ -2901,7 +3323,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const cleanCat = txData.category.trim();
       if (
         cleanCat &&
-        cleanCat !== 'Credit Card Payment' &&
+        !isReservedTransferCategory(cleanCat) &&
         cleanCat.toLowerCase() !== 'uncategorized'
       ) {
         const currentCats = get().categories;
@@ -2941,6 +3363,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         transaction_time: txData.transaction_time,
         paid_by_friend: txData.paid_by_friend,
         friend_name: txData.friend_name,
+        exclude_from_spending: txData.exclude_from_spending,
       });
 
       if (error) throw error;
@@ -2950,10 +3373,32 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       if (resolvedTime) {
         saveTransactionTimeMeta(txData.user_id, rawRealTx.id, resolvedTime);
       }
+      const isManuallyExcluded =
+        Boolean(rawRealTx.exclude_from_spending) || txData.exclude_from_spending === true;
       const realTx: Transaction = {
         ...rawRealTx,
         transaction_time: resolvedTime,
+        ...(isManuallyExcluded ? { exclude_from_spending: true } : {}),
       };
+      if (isManuallyExcluded) {
+        const curIds = get().excludedSpendingTxIds;
+        if (!curIds.includes(realTx.id)) {
+          const nextIds = [...curIds, realTx.id];
+          set({ excludedSpendingTxIds: nextIds });
+          persistLocalSpendingAndNetWorthPrefs(txData.user_id, {
+            excludedSpendingCategories: get().excludedSpendingCategories,
+            excludedSpendingTxIds: nextIds,
+            netWorthExcludedAccountIds: get().netWorthExcludedAccountIds,
+            netWorthExcludeLent: get().netWorthExcludeLent,
+            netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+          });
+          if (!isGuestUser(txData.user_id)) {
+            patchProfilePreferencesSafe(supabase, txData.user_id, {
+              excluded_spending_tx_ids: nextIds,
+            }).catch(() => {});
+          }
+        }
+      }
       set((state) => {
         const alreadyHasReal = state.transactions.some((t) => t.id === realTx.id);
         if (alreadyHasReal) {
@@ -3062,29 +3507,28 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const { accounts: reconciledAccounts, clearedIds } =
       stripCompletedCalibrations(updatedAccounts);
 
-    // Recompute budget summaries
-    const updatedSummaries = prevSummaries.map((bs) => {
-      let spent = Number(bs.spent);
-
-      if (oldTx.type === 'expense' && (bs.category === oldTx.category || bs.category === null)) {
-        spent -= Number(oldTx.amount);
+    // Recompute budget summaries respecting exclusions
+    const curState = get();
+    let nextExcludedTxIds = curState.excludedSpendingTxIds;
+    if ('exclude_from_spending' in updates) {
+      if (updates.exclude_from_spending === true) {
+        if (!nextExcludedTxIds.includes(transactionId)) {
+          nextExcludedTxIds = [...nextExcludedTxIds, transactionId];
+        }
+      } else {
+        nextExcludedTxIds = nextExcludedTxIds.filter((id) => id !== transactionId);
       }
-      if (newTx.type === 'expense' && (bs.category === newTx.category || bs.category === null)) {
-        spent += Number(newTx.amount);
+    }
+    const nextTransactionsList = prevTransactions.map((t) => (t.id === transactionId ? newTx : t));
+    const updatedSummaries = recomputeSummarySpentExcludingTransfers(
+      prevSummaries,
+      nextTransactionsList,
+      curState.selectedMonth,
+      {
+        excludedCategories: curState.excludedSpendingCategories,
+        excludedTxIds: nextExcludedTxIds,
       }
-
-      spent = Math.max(0, spent);
-      const newRemaining = Number(bs.monthly_limit) - spent;
-      const newPct =
-        bs.monthly_limit > 0 ? Math.round((spent / Number(bs.monthly_limit)) * 100) : 0;
-
-      return {
-        ...bs,
-        spent,
-        remaining: newRemaining,
-        spent_percentage: newPct,
-      };
-    });
+    );
 
     const prevBorrows = [...get().borrows];
     const linkedBorrow = prevBorrows.find((b) => b.linked_transaction_id === transactionId);
@@ -3104,13 +3548,28 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     set({
-      transactions: prevTransactions.map((t) => (t.id === transactionId ? newTx : t)),
+      transactions: nextTransactionsList,
       accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       borrows: updatedBorrows,
+      excludedSpendingTxIds: nextExcludedTxIds,
       inlineError: null,
     });
     persistFinanceCache(get());
+    if ('exclude_from_spending' in updates) {
+      persistLocalSpendingAndNetWorthPrefs(oldTx.user_id, {
+        excludedSpendingCategories: curState.excludedSpendingCategories,
+        excludedSpendingTxIds: nextExcludedTxIds,
+        netWorthExcludedAccountIds: curState.netWorthExcludedAccountIds,
+        netWorthExcludeLent: curState.netWorthExcludeLent,
+        netWorthExcludeBorrowed: curState.netWorthExcludeBorrowed,
+      });
+      if (!isGuestUser(oldTx.user_id) && !transactionId.startsWith('temp_')) {
+        patchProfilePreferencesSafe(supabase, oldTx.user_id, {
+          excluded_spending_tx_ids: nextExcludedTxIds,
+        }).catch(() => {});
+      }
+    }
 
     if (isGuestUser(oldTx.user_id)) {
       persistClearedCalibrations(clearedIds, reconciledAccounts, oldTx.user_id);
@@ -3118,7 +3577,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     if (!useOfflineQueueStore.getState().isOnline || transactionId.startsWith('temp_')) {
-      const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
+      const validTxDbFields = [
+        'account_id',
+        'type',
+        'amount',
+        'category',
+        'note',
+        'date',
+        'source',
+        'transaction_time',
+        'exclude_from_spending',
+      ];
       const dbUpdates: Record<string, any> = {};
       for (const field of validTxDbFields) {
         if (field in updates) dbUpdates[field] = (updates as any)[field];
@@ -3136,7 +3605,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
 
     try {
-      const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
+      const validTxDbFields = [
+        'account_id',
+        'type',
+        'amount',
+        'category',
+        'note',
+        'date',
+        'source',
+        'transaction_time',
+        'exclude_from_spending',
+      ];
       const dbUpdates: Record<string, any> = {};
       for (const field of validTxDbFields) {
         if (field in updates) {
@@ -3167,6 +3646,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           ...(data as Transaction),
           paid_by_friend: newTx.paid_by_friend,
           friend_name: newTx.friend_name,
+          exclude_from_spending:
+            'exclude_from_spending' in updates
+              ? Boolean(updates.exclude_from_spending)
+              : Boolean((data as Transaction).exclude_from_spending) ||
+                nextExcludedTxIds.includes(transactionId),
         };
         set((state) => ({
           transactions: state.transactions.map((t) => (t.id === transactionId ? returnedTx : t)),
@@ -3177,7 +3661,17 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
-        const validTxDbFields = ['account_id', 'type', 'amount', 'category', 'note', 'date', 'source', 'transaction_time'];
+        const validTxDbFields = [
+          'account_id',
+          'type',
+          'amount',
+          'category',
+          'note',
+          'date',
+          'source',
+          'transaction_time',
+          'exclude_from_spending',
+        ];
         const dbUpdates: Record<string, any> = {};
         for (const field of validTxDbFields) {
           if (field in updates) dbUpdates[field] = (updates as any)[field];
@@ -3209,11 +3703,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const targetTx = prevTransactions.find((t) => t.id === transactionId);
     if (!targetTx) return { success: false, error: 'Transaction not found' };
 
-    const pairedSibling = findPairedCreditCardPayment(targetTx, prevTransactions, get().accounts);
+    const pairedSibling = findPairedInternalTransfer(targetTx, prevTransactions, get().accounts);
     if (pairedSibling) {
-      const bankTx = targetTx.type === 'expense' ? targetTx : pairedSibling;
-      const cardTx = targetTx.type === 'income' ? targetTx : pairedSibling;
-      return get().deleteCreditCardPaymentPair(bankTx.id, cardTx.id);
+      const fromTx = targetTx.type === 'expense' ? targetTx : pairedSibling;
+      const toTx = targetTx.type === 'income' ? targetTx : pairedSibling;
+      return get().deleteTransferPair(fromTx.id, toTx.id);
     }
 
     const txMonth = (targetTx.date || '').slice(0, 7);
@@ -3265,25 +3759,18 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const { accounts: reconciledAccounts, clearedIds } =
       stripCompletedCalibrations(updatedAccounts);
 
-    // Revert budget spent effect if expense
-    const updatedSummaries = prevSummaries.map((bs) => {
-      if (targetTx.type === 'expense') {
-        const matchesCategory = bs.category === targetTx.category || bs.category === null;
-        if (matchesCategory) {
-          const newSpent = Math.max(0, Number(bs.spent) - Number(targetTx.amount));
-          const newRemaining = Number(bs.monthly_limit) - newSpent;
-          const newPct =
-            bs.monthly_limit > 0 ? Math.round((newSpent / Number(bs.monthly_limit)) * 100) : 0;
-          return {
-            ...bs,
-            spent: newSpent,
-            remaining: newRemaining,
-            spent_percentage: newPct,
-          };
-        }
+    const curDelState = get();
+    const nextTransactionsAfterDel = prevTransactions.filter((t) => t.id !== transactionId);
+    const nextExcludedTxAfterDel = curDelState.excludedSpendingTxIds.filter((id) => id !== transactionId);
+    const updatedSummaries = recomputeSummarySpentExcludingTransfers(
+      prevSummaries,
+      nextTransactionsAfterDel,
+      curDelState.selectedMonth,
+      {
+        excludedCategories: curDelState.excludedSpendingCategories,
+        excludedTxIds: nextExcludedTxAfterDel,
       }
-      return bs;
-    });
+    );
 
     const updatedBorrows = (isFriendPaidTx || isBorrowTx)
       ? prevBorrows.filter((b) => b.linked_transaction_id !== transactionId)
@@ -3292,13 +3779,28 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
         );
 
     set({
-      transactions: prevTransactions.filter((t) => t.id !== transactionId),
+      transactions: nextTransactionsAfterDel,
       accounts: reconciledAccounts,
       budgetSummaries: updatedSummaries,
       borrows: updatedBorrows,
+      excludedSpendingTxIds: nextExcludedTxAfterDel,
       inlineError: null,
     });
     persistFinanceCache(get());
+    if (nextExcludedTxAfterDel.length !== curDelState.excludedSpendingTxIds.length) {
+      persistLocalSpendingAndNetWorthPrefs(targetTx.user_id, {
+        excludedSpendingCategories: curDelState.excludedSpendingCategories,
+        excludedSpendingTxIds: nextExcludedTxAfterDel,
+        netWorthExcludedAccountIds: curDelState.netWorthExcludedAccountIds,
+        netWorthExcludeLent: curDelState.netWorthExcludeLent,
+        netWorthExcludeBorrowed: curDelState.netWorthExcludeBorrowed,
+      });
+      if (!isGuestUser(targetTx.user_id) && !transactionId.startsWith('temp_')) {
+        patchProfilePreferencesSafe(supabase, targetTx.user_id, {
+          excluded_spending_tx_ids: nextExcludedTxAfterDel,
+        }).catch(() => {});
+      }
+    }
 
     if (isGuestUser(targetTx.user_id)) {
       persistClearedCalibrations(clearedIds, reconciledAccounts, targetTx.user_id);
@@ -4364,6 +4866,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       source: 'manual',
       paid_by_friend: true,
       friend_name: cleanFriendName,
+      exclude_from_spending: params.exclude_from_spending === true,
       created_at: nowIso,
     };
 
@@ -4380,26 +4883,21 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       updated_at: nowIso,
     };
 
-    // Update budget summaries for this expense
-    const updatedSummaries = prevSummaries.map((bs) => {
-      const matchesCategory = bs.category === params.category || bs.category === null;
-      if (matchesCategory) {
-        const newSpent = Number(bs.spent) + Number(params.amount);
-        const newRemaining = Number(bs.monthly_limit) - newSpent;
-        const newPct =
-          bs.monthly_limit > 0 ? Math.round((newSpent / Number(bs.monthly_limit)) * 100) : 0;
-        return {
-          ...bs,
-          spent: newSpent,
-          remaining: newRemaining,
-          spent_percentage: newPct,
-        };
+    // Update budget summaries for this expense respecting exclusions
+    const friendState = get();
+    const updatedTransactionsFriend = [optimisticTx, ...prevTransactions];
+    const updatedSummaries = recomputeSummarySpentExcludingTransfers(
+      prevSummaries,
+      updatedTransactionsFriend,
+      friendState.selectedMonth,
+      {
+        excludedCategories: friendState.excludedSpendingCategories,
+        excludedTxIds: friendState.excludedSpendingTxIds,
       }
-      return bs;
-    });
+    );
 
     set({
-      transactions: [optimisticTx, ...prevTransactions],
+      transactions: updatedTransactionsFriend,
       loans: [optimisticLoan, ...prevLoans],
       budgetSummaries: updatedSummaries,
       inlineError: null,
@@ -4412,27 +4910,45 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     try {
       // 1. Insert expense transaction into Supabase (account_id: null so no user account is debited)
-      const { data: txData, error: txError } = await supabase
-        .from('transactions')
-        .insert({
-          user_id: params.user_id,
-          account_id: null,
-          type: 'expense',
-          amount: params.amount,
-          category: params.category,
-          note: params.note ? `[Paid by ${cleanFriendName}] ${params.note}` : `[Paid by ${cleanFriendName}]`,
-          date: params.date,
-          source: 'manual',
-        })
-        .select()
-        .single();
+      const { data: txData, error: txError } = await insertTransactionSafe(supabase, {
+        user_id: params.user_id,
+        account_id: null,
+        type: 'expense',
+        amount: params.amount,
+        category: params.category,
+        note: params.note ? `[Paid by ${cleanFriendName}] ${params.note}` : `[Paid by ${cleanFriendName}]`,
+        date: params.date,
+        source: 'manual',
+        paid_by_friend: true,
+        friend_name: cleanFriendName,
+        exclude_from_spending: params.exclude_from_spending === true,
+      });
 
       if (txError) throw txError;
       const realTx: Transaction = {
         ...(txData as Transaction),
         paid_by_friend: true,
         friend_name: cleanFriendName,
+        exclude_from_spending:
+          Boolean((txData as Transaction).exclude_from_spending) || params.exclude_from_spending === true,
       };
+      if (realTx.exclude_from_spending) {
+        const curIds = get().excludedSpendingTxIds;
+        if (!curIds.includes(realTx.id)) {
+          const nextIds = [...curIds, realTx.id];
+          set({ excludedSpendingTxIds: nextIds });
+          persistLocalSpendingAndNetWorthPrefs(params.user_id, {
+            excludedSpendingCategories: get().excludedSpendingCategories,
+            excludedSpendingTxIds: nextIds,
+            netWorthExcludedAccountIds: get().netWorthExcludedAccountIds,
+            netWorthExcludeLent: get().netWorthExcludeLent,
+            netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+          });
+          patchProfilePreferencesSafe(supabase, params.user_id, {
+            excluded_spending_tx_ids: nextIds,
+          }).catch(() => {});
+        }
+      }
 
       // 2. Insert borrowed loan row linked to the expense transaction
       const { data: loanData, error: loanError } = await supabase
@@ -4474,13 +4990,23 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     const prevBudgets = [...get().budgets];
     const prevSummaries = [...get().budgetSummaries];
     const allTx = get().transactions;
+    const budgetState = get();
+    const budgetFilter: SpendingExclusionFilter = {
+      excludedCategories: budgetState.excludedSpendingCategories,
+      excludedTxIds: budgetState.excludedSpendingTxIds,
+    };
 
     // 1. Calculate optimistic spent for this category and month directly from local transactions (0ms)
     const txForMonth = allTx.filter(
-      (t) => t.type === 'expense' && t.date.startsWith(budgetData.month)
+      (t) => t.type === 'expense' && !isInternalTransferTx(t) && t.date.startsWith(budgetData.month)
     );
     const spent = txForMonth
-      .filter((t) => (budgetData.category === null ? true : t.category === budgetData.category))
+      .filter((t) =>
+        budgetData.category === null
+          ? !isTxExcludedFromSpending(t, budgetFilter)
+          : (t.category || '').trim().toLowerCase() === budgetData.category.trim().toLowerCase() &&
+            !isTxManuallyExcludedFromSpending(t, budgetFilter.excludedTxIds)
+      )
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
     const remaining = budgetData.monthly_limit - spent;
@@ -4925,11 +5451,29 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
   deleteAccountOptimistic: async (accountId) => {
     const prevAccounts = [...get().accounts];
     const targetAcc = prevAccounts.find((a) => a.id === accountId);
+    const prevExcludedAccounts = get().netWorthExcludedAccountIds;
+    const nextExcludedAccounts = prevExcludedAccounts.filter((id) => id !== accountId);
     set({
       accounts: prevAccounts.filter((a) => a.id !== accountId),
+      netWorthExcludedAccountIds: nextExcludedAccounts,
       inlineError: null,
     });
     persistFinanceCache(get());
+    const accOwnerUid = targetAcc?.user_id || get().currentUserId;
+    if (accOwnerUid && nextExcludedAccounts.length !== prevExcludedAccounts.length) {
+      persistLocalSpendingAndNetWorthPrefs(accOwnerUid, {
+        excludedSpendingCategories: get().excludedSpendingCategories,
+        excludedSpendingTxIds: get().excludedSpendingTxIds,
+        netWorthExcludedAccountIds: nextExcludedAccounts,
+        netWorthExcludeLent: get().netWorthExcludeLent,
+        netWorthExcludeBorrowed: get().netWorthExcludeBorrowed,
+      });
+      if (!isGuestUser(accOwnerUid)) {
+        patchProfilePreferencesSafe(supabase, accOwnerUid, {
+          net_worth_excluded_account_ids: nextExcludedAccounts,
+        }).catch(() => {});
+      }
+    }
 
     removeAccountMetadata(targetAcc?.user_id || get().currentUserId, accountId);
 
@@ -4982,9 +5526,32 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
   },
 
-  // Credit Card Bill Payment
-  payCreditCardBill: async (creditCardId, fromAccountId, amount, userId, date, note) => {
+  // Credit Card Bill Payment & Source-to-Source Transfers
+  payCreditCardBill: async (
+    creditCardId,
+    fromAccountId,
+    amount,
+    userId,
+    date,
+    note,
+    transactionTime
+  ) => {
     const txDate = date || new Date().toISOString().substring(0, 10);
+    const txMonth = txDate.slice(0, 7);
+    if (txMonth && get().isMonthLocked(txMonth)) {
+      const lockStatus = getMonthLockStatus(txMonth);
+      return {
+        success: false,
+        error: lockStatus.isFullyClosed
+          ? `Month ${txMonth} is permanently closed. Cannot log payments to closed months.`
+          : `Month ${txMonth} is locked. Unlock it first before logging payments.`,
+      };
+    }
+
+    if (fromAccountId === creditCardId) {
+      return { success: false, error: 'Source and Credit Card accounts must be different' };
+    }
+
     const prevAccounts = [...get().accounts];
     const prevTransactions = [...get().transactions];
 
@@ -5016,6 +5583,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       category: 'Credit Card Payment',
       note: cleanNote || `Bill payment to ${card.name}`,
       date: txDate,
+      transaction_time: transactionTime ?? null,
       source: 'manual',
       created_at: nowIso,
     };
@@ -5029,9 +5597,15 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       category: 'Credit Card Payment',
       note: cleanNote || `Bill payment from ${sourceAcc.name}`,
       date: txDate,
+      transaction_time: transactionTime ?? null,
       source: 'manual',
       created_at: nowIso,
     };
+
+    if (transactionTime) {
+      saveTransactionTimeMeta(userId, tempBankTxId, transactionTime);
+      saveTransactionTimeMeta(userId, tempCardTxId, transactionTime);
+    }
 
     const cardMeta = inMemoryAccountMetadata[creditCardId];
     const cardBDay = card.billing_cycle_day ?? cardMeta?.billing_cycle_day;
@@ -5071,7 +5645,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     set({
       accounts: reconciledAccounts,
-      transactions: [bankTx, cardTx, ...prevTransactions],
+      transactions: sortTransactionsNewestFirst([bankTx, cardTx, ...prevTransactions]),
       inlineError: null,
     });
     persistFinanceCache(get());
@@ -5081,43 +5655,74 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       return { success: true };
     }
 
+    if (!useOfflineQueueStore.getState().isOnline) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId,
+        entity: 'cc_payment',
+        action: 'create',
+        tempId: tempBankTxId,
+        payload: {
+          userId,
+          creditCardId,
+          toAccountId: creditCardId,
+          fromAccountId,
+          amount: paymentAmount,
+          date: txDate,
+          note: cleanNote,
+          fromNote: bankTx.note,
+          toNote: cardTx.note,
+          category: 'Credit Card Payment',
+          transactionTime: transactionTime ?? null,
+          tempFromTxId: tempBankTxId,
+          tempToTxId: tempCardTxId,
+        },
+      });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
     try {
       const [bankRes, cardRes] = await Promise.all([
-        supabase
-          .from('transactions')
-          .insert({
-            user_id: userId,
-            account_id: fromAccountId,
-            type: 'expense',
-            amount: paymentAmount,
-            category: 'Credit Card Payment',
-            note: bankTx.note,
-            date: txDate,
-            source: 'manual',
-          })
-          .select()
-          .single(),
-        supabase
-          .from('transactions')
-          .insert({
-            user_id: userId,
-            account_id: creditCardId,
-            type: 'income',
-            amount: paymentAmount,
-            category: 'Credit Card Payment',
-            note: cardTx.note,
-            date: txDate,
-            source: 'manual',
-          })
-          .select()
-          .single(),
+        insertTransactionSafe(supabase, {
+          user_id: userId,
+          account_id: fromAccountId,
+          type: 'expense',
+          amount: paymentAmount,
+          category: 'Credit Card Payment',
+          note: bankTx.note,
+          date: txDate,
+          source: 'manual',
+          transaction_time: transactionTime ?? null,
+        }),
+        insertTransactionSafe(supabase, {
+          user_id: userId,
+          account_id: creditCardId,
+          type: 'income',
+          amount: paymentAmount,
+          category: 'Credit Card Payment',
+          note: cardTx.note,
+          date: txDate,
+          source: 'manual',
+          transaction_time: transactionTime ?? null,
+        }),
       ]);
 
       if (bankRes.error) throw bankRes.error;
       if (cardRes.error) throw cardRes.error;
 
-      const insertedBankTx = bankRes.data as Transaction;
-      const insertedCardTx = cardRes.data as Transaction;
+      const insertedBankTx = {
+        ...(bankRes.data as Transaction),
+        transaction_time: (bankRes.data as Transaction).transaction_time ?? transactionTime ?? null,
+      };
+      const insertedCardTx = {
+        ...(cardRes.data as Transaction),
+        transaction_time: (cardRes.data as Transaction).transaction_time ?? transactionTime ?? null,
+      };
+      if (transactionTime) {
+        saveTransactionTimeMeta(userId, insertedBankTx.id, transactionTime);
+        saveTransactionTimeMeta(userId, insertedCardTx.id, transactionTime);
+      }
 
       set((state) => ({
         transactions: sortTransactionsNewestFirst(
@@ -5140,13 +5745,21 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
           userId,
           entity: 'cc_payment',
           action: 'create',
+          tempId: tempBankTxId,
           payload: {
             userId,
             creditCardId,
+            toAccountId: creditCardId,
             fromAccountId,
             amount: paymentAmount,
             date: txDate,
-            note,
+            note: cleanNote,
+            fromNote: bankTx.note,
+            toNote: cardTx.note,
+            category: 'Credit Card Payment',
+            transactionTime: transactionTime ?? null,
+            tempFromTxId: tempBankTxId,
+            tempToTxId: tempCardTxId,
           },
         });
         persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
@@ -5162,29 +5775,266 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     }
   },
 
-  updateCreditCardPaymentPair: async ({
-    bankTxId,
-    cardTxId,
+  transferBetweenAccounts: async ({
     fromAccountId,
-    creditCardId,
+    toAccountId,
+    amount,
+    userId,
+    date,
+    note,
+    transactionTime,
+  }) => {
+    const txDate = date || new Date().toISOString().substring(0, 10);
+    const txMonth = txDate.slice(0, 7);
+    if (txMonth && get().isMonthLocked(txMonth)) {
+      const lockStatus = getMonthLockStatus(txMonth);
+      return {
+        success: false,
+        error: lockStatus.isFullyClosed
+          ? `Month ${txMonth} is permanently closed. Transfers cannot be logged to closed months.`
+          : `Month ${txMonth} is locked. Unlock it first before logging transfers.`,
+      };
+    }
+
+    if (!fromAccountId || !toAccountId) {
+      return { success: false, error: 'Please select both From and To accounts' };
+    }
+    if (fromAccountId === toAccountId) {
+      return { success: false, error: 'Source and destination accounts must be different' };
+    }
+
+    const prevAccounts = [...get().accounts];
+    const fromAcc = prevAccounts.find((a) => a.id === fromAccountId);
+    const toAcc = prevAccounts.find((a) => a.id === toAccountId);
+    if (!fromAcc || !toAcc) {
+      return { success: false, error: 'Source or destination account not found' };
+    }
+
+    const transferAmount = Number(amount);
+    if (isNaN(transferAmount) || transferAmount <= 0) {
+      return { success: false, error: 'Please enter a valid transfer amount' };
+    }
+
+    // Transfers into a credit card behave identically to Credit Card Bill Payment
+    if (toAcc.type === 'credit_card' && fromAcc.type !== 'credit_card') {
+      return get().payCreditCardBill(
+        toAccountId,
+        fromAccountId,
+        transferAmount,
+        userId,
+        txDate,
+        note,
+        transactionTime
+      );
+    }
+
+    const prevTransactions = [...get().transactions];
+    const nowIso = new Date().toISOString();
+    const stamp = Date.now();
+    const tempFromTxId = `temp_xfer_from_${stamp}`;
+    const tempToTxId = `temp_xfer_to_${stamp + 1}`;
+    const cleanNote = note?.trim() || null;
+
+    const fromTx: Transaction = {
+      id: tempFromTxId,
+      user_id: userId,
+      account_id: fromAccountId,
+      type: 'expense',
+      amount: transferAmount,
+      category: SELF_TRANSFER_CATEGORY,
+      note: cleanNote || `Transfer to ${toAcc.name}`,
+      date: txDate,
+      transaction_time: transactionTime ?? null,
+      source: 'manual',
+      created_at: nowIso,
+    };
+
+    const toTx: Transaction = {
+      id: tempToTxId,
+      user_id: userId,
+      account_id: toAccountId,
+      type: 'income',
+      amount: transferAmount,
+      category: SELF_TRANSFER_CATEGORY,
+      note: cleanNote || `Transfer from ${fromAcc.name}`,
+      date: txDate,
+      transaction_time: transactionTime ?? null,
+      source: 'manual',
+      created_at: nowIso,
+    };
+
+    if (transactionTime) {
+      saveTransactionTimeMeta(userId, tempFromTxId, transactionTime);
+      saveTransactionTimeMeta(userId, tempToTxId, transactionTime);
+    }
+
+    const updatedAccounts = prevAccounts.map((a) => {
+      if (a.id === fromAccountId) {
+        return { ...a, current_balance: Number(a.current_balance) - transferAmount };
+      }
+      if (a.id === toAccountId) {
+        return { ...a, current_balance: Number(a.current_balance) + transferAmount };
+      }
+      return a;
+    });
+    const { accounts: reconciledAccounts, clearedIds } =
+      stripCompletedCalibrations(updatedAccounts);
+
+    set({
+      accounts: reconciledAccounts,
+      transactions: sortTransactionsNewestFirst([fromTx, toTx, ...prevTransactions]),
+      inlineError: null,
+    });
+    persistFinanceCache(get());
+
+    if (isGuestUser(userId)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
+      return { success: true };
+    }
+
+    if (!useOfflineQueueStore.getState().isOnline) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId,
+        entity: 'account_transfer',
+        action: 'create',
+        tempId: tempFromTxId,
+        payload: {
+          userId,
+          fromAccountId,
+          toAccountId,
+          amount: transferAmount,
+          date: txDate,
+          note: cleanNote,
+          fromNote: fromTx.note,
+          toNote: toTx.note,
+          category: SELF_TRANSFER_CATEGORY,
+          transactionTime: transactionTime ?? null,
+          tempFromTxId,
+          tempToTxId,
+        },
+      });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
+      set({ syncStatus: 'pending_sync', inlineError: null });
+      return { success: true };
+    }
+
+    try {
+      const [fromRes, toRes] = await Promise.all([
+        insertTransactionSafe(supabase, {
+          user_id: userId,
+          account_id: fromAccountId,
+          type: 'expense',
+          amount: transferAmount,
+          category: SELF_TRANSFER_CATEGORY,
+          note: fromTx.note,
+          date: txDate,
+          source: 'manual',
+          transaction_time: transactionTime ?? null,
+        }),
+        insertTransactionSafe(supabase, {
+          user_id: userId,
+          account_id: toAccountId,
+          type: 'income',
+          amount: transferAmount,
+          category: SELF_TRANSFER_CATEGORY,
+          note: toTx.note,
+          date: txDate,
+          source: 'manual',
+          transaction_time: transactionTime ?? null,
+        }),
+      ]);
+
+      if (fromRes.error) throw fromRes.error;
+      if (toRes.error) throw toRes.error;
+
+      const insertedFromTx = {
+        ...(fromRes.data as Transaction),
+        transaction_time: (fromRes.data as Transaction).transaction_time ?? transactionTime ?? null,
+      };
+      const insertedToTx = {
+        ...(toRes.data as Transaction),
+        transaction_time: (toRes.data as Transaction).transaction_time ?? transactionTime ?? null,
+      };
+      if (transactionTime) {
+        saveTransactionTimeMeta(userId, insertedFromTx.id, transactionTime);
+        saveTransactionTimeMeta(userId, insertedToTx.id, transactionTime);
+      }
+
+      set((state) => ({
+        transactions: sortTransactionsNewestFirst(
+          deduplicateTransactions(
+            state.transactions.map((t) => {
+              if (t.id === tempFromTxId) return insertedFromTx;
+              if (t.id === tempToTxId) return insertedToTx;
+              return t;
+            })
+          )
+        ),
+      }));
+      persistFinanceCache(get());
+      persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
+      return { success: true };
+    } catch (err: any) {
+      if (isNetworkError(err)) {
+        await useOfflineQueueStore.getState().enqueue({
+          userId,
+          entity: 'account_transfer',
+          action: 'create',
+          tempId: tempFromTxId,
+          payload: {
+            userId,
+            fromAccountId,
+            toAccountId,
+            amount: transferAmount,
+            date: txDate,
+            note: cleanNote,
+            fromNote: fromTx.note,
+            toNote: toTx.note,
+            category: SELF_TRANSFER_CATEGORY,
+            transactionTime: transactionTime ?? null,
+            tempFromTxId,
+            tempToTxId,
+          },
+        });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, userId);
+        set({ syncStatus: 'pending_sync', inlineError: null });
+        return { success: true };
+      }
+      set({
+        accounts: prevAccounts,
+        transactions: prevTransactions,
+        inlineError: `Could not complete transfer: ${err.message || 'Network error'}. Rolled back.`,
+      });
+      return { success: false, error: err.message };
+    }
+  },
+
+  updateTransferPair: async ({
+    fromTxId,
+    toTxId,
+    fromAccountId,
+    toAccountId,
     amount,
     date,
     note,
   }) => {
     const prevTransactions = [...get().transactions];
     const prevAccounts = [...get().accounts];
-    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
-    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
-    if (!bankTx || !cardTx) {
-      return { success: false, error: 'Linked credit card payment entries not found' };
+    const oldFromTx = prevTransactions.find((t) => t.id === fromTxId);
+    const oldToTx = prevTransactions.find((t) => t.id === toTxId);
+    if (!oldFromTx || !oldToTx) {
+      return { success: false, error: 'Linked transfer entries not found' };
     }
 
     const numAmount = Number(amount);
     if (isNaN(numAmount) || numAmount <= 0) {
-      return { success: false, error: 'Please enter a valid payment amount' };
+      return { success: false, error: 'Please enter a valid transfer amount' };
+    }
+    if (fromAccountId === toAccountId) {
+      return { success: false, error: 'Source and destination accounts must be different' };
     }
 
-    const oldMonths = [(bankTx.date || '').slice(0, 7), (cardTx.date || '').slice(0, 7)];
+    const oldMonths = [(oldFromTx.date || '').slice(0, 7), (oldToTx.date || '').slice(0, 7)];
     const newMonth = (date || '').slice(0, 7);
     for (const m of [...oldMonths, newMonth]) {
       if (m && get().isMonthLocked(m)) {
@@ -5198,37 +6048,46 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       }
     }
 
-    const sourceAcc = prevAccounts.find((a) => a.id === fromAccountId);
-    const cardAcc = prevAccounts.find((a) => a.id === creditCardId);
-    if (!sourceAcc || !cardAcc) {
-      return { success: false, error: 'Source or Credit Card account not found' };
+    const fromAcc = prevAccounts.find((a) => a.id === fromAccountId);
+    const toAcc = prevAccounts.find((a) => a.id === toAccountId);
+    if (!fromAcc || !toAcc) {
+      return { success: false, error: 'Source or destination account not found' };
     }
 
+    const nextCategory =
+      toAcc.type === 'credit_card' && fromAcc.type !== 'credit_card'
+        ? 'Credit Card Payment'
+        : SELF_TRANSFER_CATEGORY;
+    const isCardBill = nextCategory === 'Credit Card Payment';
     const cleanNote = note?.trim() || null;
-    const bankNote = cleanNote || `Bill payment to ${cardAcc.name}`;
-    const cardNote = cleanNote || `Bill payment from ${sourceAcc.name}`;
+    const fromNote =
+      cleanNote || (isCardBill ? `Bill payment to ${toAcc.name}` : `Transfer to ${toAcc.name}`);
+    const toNote =
+      cleanNote || (isCardBill ? `Bill payment from ${fromAcc.name}` : `Transfer from ${fromAcc.name}`);
 
-    const nextBankTx: Transaction = {
-      ...bankTx,
+    const nextFromTx: Transaction = {
+      ...oldFromTx,
       account_id: fromAccountId,
       amount: numAmount,
+      category: nextCategory,
       date,
-      note: bankNote,
+      note: fromNote,
     };
-    const nextCardTx: Transaction = {
-      ...cardTx,
-      account_id: creditCardId,
+    const nextToTx: Transaction = {
+      ...oldToTx,
+      account_id: toAccountId,
       amount: numAmount,
+      category: nextCategory,
       date,
-      note: cardNote,
+      note: toNote,
     };
 
     const updatedAccounts = prevAccounts.map((acc) => {
       let balance = Number(acc.current_balance || 0);
-      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
-      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      if (acc.id === oldFromTx.account_id) balance += Number(oldFromTx.amount || 0);
+      if (acc.id === oldToTx.account_id) balance -= Number(oldToTx.amount || 0);
       if (acc.id === fromAccountId) balance -= numAmount;
-      if (acc.id === creditCardId) balance += numAmount;
+      if (acc.id === toAccountId) balance += numAmount;
       return { ...acc, current_balance: balance };
     });
     const { accounts: reconciledAccounts, clearedIds } =
@@ -5238,8 +6097,8 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       accounts: reconciledAccounts,
       transactions: sortTransactionsNewestFirst(
         prevTransactions.map((t) => {
-          if (t.id === bankTxId) return nextBankTx;
-          if (t.id === cardTxId) return nextCardTx;
+          if (t.id === fromTxId) return nextFromTx;
+          if (t.id === toTxId) return nextToTx;
           return t;
         })
       ),
@@ -5247,97 +6106,129 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
     });
     persistFinanceCache(get());
 
-    if (isGuestUser(bankTx.user_id)) {
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+    if (isGuestUser(oldFromTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldFromTx.user_id);
       return { success: true };
     }
 
-    const bankUpdates = { account_id: fromAccountId, amount: numAmount, date, note: bankNote };
-    const cardUpdates = { account_id: creditCardId, amount: numAmount, date, note: cardNote };
+    const queuePayload = {
+      fromTxId,
+      toTxId,
+      fromAccountId,
+      toAccountId,
+      creditCardId: toAccountId,
+      amount: numAmount,
+      category: nextCategory,
+      date,
+      note: cleanNote,
+      fromNote,
+      toNote,
+    };
 
-    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
-      await Promise.all([
-        useOfflineQueueStore.getState().enqueue({
-          userId: bankTx.user_id,
-          entity: 'transaction',
-          action: 'update',
-          targetId: bankTxId,
-          payload: bankUpdates,
-        }),
-        useOfflineQueueStore.getState().enqueue({
-          userId: cardTx.user_id,
-          entity: 'transaction',
-          action: 'update',
-          targetId: cardTxId,
-          payload: cardUpdates,
-        }),
-      ]);
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+    if (
+      !useOfflineQueueStore.getState().isOnline ||
+      fromTxId.startsWith('temp_') ||
+      toTxId.startsWith('temp_')
+    ) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: oldFromTx.user_id,
+        entity: 'account_transfer',
+        action: 'update',
+        targetId: fromTxId,
+        payload: queuePayload,
+      });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldFromTx.user_id);
       set({ syncStatus: 'pending_sync', inlineError: null });
       return { success: true };
     }
 
+    const fromUpdates = {
+      account_id: fromAccountId,
+      amount: numAmount,
+      category: nextCategory,
+      date,
+      note: fromNote,
+    };
+    const toUpdates = {
+      account_id: toAccountId,
+      amount: numAmount,
+      category: nextCategory,
+      date,
+      note: toNote,
+    };
+
     try {
-      const [resBank, resCard] = await Promise.all([
-        updateTransactionSafe(supabase, bankTxId, bankUpdates, { returnRow: true }),
-        updateTransactionSafe(supabase, cardTxId, cardUpdates, { returnRow: true }),
+      const [resFrom, resTo] = await Promise.all([
+        updateTransactionSafe(supabase, fromTxId, fromUpdates, { returnRow: true }),
+        updateTransactionSafe(supabase, toTxId, toUpdates, { returnRow: true }),
       ]);
-      if (resBank.error) throw resBank.error;
-      if (resCard.error) throw resCard.error;
+      if (resFrom.error) throw resFrom.error;
+      if (resTo.error) throw resTo.error;
 
       set((state) => ({
         transactions: sortTransactionsNewestFirst(
           state.transactions.map((t) => {
-            if (t.id === bankTxId && resBank.data) return resBank.data as Transaction;
-            if (t.id === cardTxId && resCard.data) return resCard.data as Transaction;
+            if (t.id === fromTxId && resFrom.data) return resFrom.data as Transaction;
+            if (t.id === toTxId && resTo.data) return resTo.data as Transaction;
             return t;
           })
         ),
       }));
       persistFinanceCache(get());
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      persistClearedCalibrations(clearedIds, reconciledAccounts, oldFromTx.user_id);
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
-        await Promise.all([
-          useOfflineQueueStore.getState().enqueue({
-            userId: bankTx.user_id,
-            entity: 'transaction',
-            action: 'update',
-            targetId: bankTxId,
-            payload: bankUpdates,
-          }),
-          useOfflineQueueStore.getState().enqueue({
-            userId: cardTx.user_id,
-            entity: 'transaction',
-            action: 'update',
-            targetId: cardTxId,
-            payload: cardUpdates,
-          }),
-        ]);
-        persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+        await useOfflineQueueStore.getState().enqueue({
+          userId: oldFromTx.user_id,
+          entity: 'account_transfer',
+          action: 'update',
+          targetId: fromTxId,
+          payload: queuePayload,
+        });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, oldFromTx.user_id);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
       set({
         accounts: prevAccounts,
         transactions: prevTransactions,
-        inlineError: `Could not update card bill payment: ${err.message || 'Network error'}. Rolled back.`,
+        inlineError: `Could not update transfer: ${err.message || 'Network error'}. Rolled back.`,
       });
       return { success: false, error: err.message };
     }
   },
 
-  deleteCreditCardPaymentPair: async (bankTxId: string, cardTxId: string) => {
+  updateCreditCardPaymentPair: async ({
+    bankTxId,
+    cardTxId,
+    fromAccountId,
+    creditCardId,
+    amount,
+    date,
+    note,
+  }) => {
+    return get().updateTransferPair({
+      fromTxId: bankTxId,
+      toTxId: cardTxId,
+      fromAccountId,
+      toAccountId: creditCardId,
+      amount,
+      date,
+      note,
+    });
+  },
+
+  deleteTransferPair: async (fromTxId: string, toTxId: string) => {
     const prevTransactions = [...get().transactions];
     const prevAccounts = [...get().accounts];
-    const bankTx = prevTransactions.find((t) => t.id === bankTxId);
-    const cardTx = prevTransactions.find((t) => t.id === cardTxId);
-    if (!bankTx || !cardTx) {
-      return { success: false, error: 'Linked credit card payment entries not found' };
+    const fromTx = prevTransactions.find((t) => t.id === fromTxId);
+    const toTx = prevTransactions.find((t) => t.id === toTxId);
+    if (!fromTx || !toTx) {
+      return { success: false, error: 'Linked transfer entries not found' };
     }
 
-    for (const tx of [bankTx, cardTx]) {
+    for (const tx of [fromTx, toTx]) {
       const m = (tx.date || '').slice(0, 7);
       if (m && get().isMonthLocked(m)) {
         const lockStatus = getMonthLockStatus(m);
@@ -5352,43 +6243,38 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     const updatedAccounts = prevAccounts.map((acc) => {
       let balance = Number(acc.current_balance || 0);
-      if (acc.id === bankTx.account_id) balance += Number(bankTx.amount || 0);
-      if (acc.id === cardTx.account_id) balance -= Number(cardTx.amount || 0);
+      if (acc.id === fromTx.account_id) balance += Number(fromTx.amount || 0);
+      if (acc.id === toTx.account_id) balance -= Number(toTx.amount || 0);
       return { ...acc, current_balance: balance };
     });
     const { accounts: reconciledAccounts, clearedIds } =
       stripCompletedCalibrations(updatedAccounts);
 
     set({
-      transactions: prevTransactions.filter((t) => t.id !== bankTxId && t.id !== cardTxId),
+      transactions: prevTransactions.filter((t) => t.id !== fromTxId && t.id !== toTxId),
       accounts: reconciledAccounts,
       inlineError: null,
     });
     persistFinanceCache(get());
 
-    if (isGuestUser(bankTx.user_id)) {
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+    if (isGuestUser(fromTx.user_id)) {
+      persistClearedCalibrations(clearedIds, reconciledAccounts, fromTx.user_id);
       return { success: true };
     }
 
-    if (!useOfflineQueueStore.getState().isOnline || bankTxId.startsWith('temp_') || cardTxId.startsWith('temp_')) {
-      await Promise.all([
-        useOfflineQueueStore.getState().enqueue({
-          userId: bankTx.user_id,
-          entity: 'transaction',
-          action: 'delete',
-          targetId: bankTxId,
-          payload: {},
-        }),
-        useOfflineQueueStore.getState().enqueue({
-          userId: cardTx.user_id,
-          entity: 'transaction',
-          action: 'delete',
-          targetId: cardTxId,
-          payload: {},
-        }),
-      ]);
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+    if (
+      !useOfflineQueueStore.getState().isOnline ||
+      fromTxId.startsWith('temp_') ||
+      toTxId.startsWith('temp_')
+    ) {
+      await useOfflineQueueStore.getState().enqueue({
+        userId: fromTx.user_id,
+        entity: 'account_transfer',
+        action: 'delete',
+        targetId: fromTxId,
+        payload: { fromTxId, toTxId },
+      });
+      persistClearedCalibrations(clearedIds, reconciledAccounts, fromTx.user_id);
       set({ syncStatus: 'pending_sync', inlineError: null });
       return { success: true };
     }
@@ -5397,39 +6283,34 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       const { error } = await supabase
         .from('transactions')
         .delete()
-        .in('id', [bankTxId, cardTxId]);
+        .in('id', [fromTxId, toTxId]);
       if (error) throw error;
-      persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+      persistClearedCalibrations(clearedIds, reconciledAccounts, fromTx.user_id);
       return { success: true };
     } catch (err: any) {
       if (isNetworkError(err)) {
-        await Promise.all([
-          useOfflineQueueStore.getState().enqueue({
-            userId: bankTx.user_id,
-            entity: 'transaction',
-            action: 'delete',
-            targetId: bankTxId,
-            payload: {},
-          }),
-          useOfflineQueueStore.getState().enqueue({
-            userId: cardTx.user_id,
-            entity: 'transaction',
-            action: 'delete',
-            targetId: cardTxId,
-            payload: {},
-          }),
-        ]);
-        persistClearedCalibrations(clearedIds, reconciledAccounts, bankTx.user_id);
+        await useOfflineQueueStore.getState().enqueue({
+          userId: fromTx.user_id,
+          entity: 'account_transfer',
+          action: 'delete',
+          targetId: fromTxId,
+          payload: { fromTxId, toTxId },
+        });
+        persistClearedCalibrations(clearedIds, reconciledAccounts, fromTx.user_id);
         set({ syncStatus: 'pending_sync', inlineError: null });
         return { success: true };
       }
       set({
         accounts: prevAccounts,
         transactions: prevTransactions,
-        inlineError: `Could not delete card bill payment: ${err.message || 'Network error'}. Rolled back.`,
+        inlineError: `Could not delete transfer: ${err.message || 'Network error'}. Rolled back.`,
       });
       return { success: false, error: err.message };
     }
+  },
+
+  deleteCreditCardPaymentPair: async (bankTxId: string, cardTxId: string) => {
+    return get().deleteTransferPair(bankTxId, cardTxId);
   },
 
   triggerCloudSync: async () => {
@@ -5463,7 +6344,12 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
                 t.account_id === tempId ? { ...t, account_id: realRow.id } : t
               ),
             }));
-          } else if (entity === 'transaction' && realRow?.id) {
+          } else if (
+            (entity === 'transaction' ||
+              entity === 'account_transfer' ||
+              entity === 'cc_payment') &&
+            realRow?.id
+          ) {
             set((state) => ({
               transactions: sortTransactionsNewestFirst(
                 deduplicateTransactions(
@@ -6008,10 +6894,10 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
 
     const monthTxs = transactions.filter((t) => (t.date || '').startsWith(month));
     const totalIncome = monthTxs
-      .filter((t) => t.type === 'income' && !isCreditCardPaymentTx(t))
+      .filter((t) => t.type === 'income' && !isInternalTransferTx(t))
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
     const totalExpense = monthTxs
-      .filter((t) => t.type === 'expense' && !isCreditCardPaymentTx(t))
+      .filter((t) => t.type === 'expense' && !isInternalTransferTx(t))
       .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
     const accountsSnapshot: MonthlySnapshotAccount[] = historicalAccounts.map((a) => ({
@@ -6099,6 +6985,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       monthlySnapshots: [],
       budgets: [],
       budgetSummaries: [],
+      excludedSpendingCategories: [],
+      excludedSpendingTxIds: [],
+      netWorthExcludedAccountIds: [],
+      netWorthExcludeLent: false,
+      netWorthExcludeBorrowed: false,
       lastSyncedAt: null,
       syncStatus: 'idle',
     });
@@ -6109,6 +7000,7 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       AsyncStorage.removeItem(getDeletedIncomeCategoriesKey(uid)),
       AsyncStorage.removeItem(getAccountOrderKey(uid)),
       AsyncStorage.removeItem(getAccountMetaKey(uid)),
+      AsyncStorage.removeItem(getSpendingAndNetWorthPrefsKey(uid)),
     ]);
   },
 
@@ -6129,6 +7021,11 @@ export const useFinanceStore = create<FinanceState>((set, get) => ({
       budgetSummaries: [],
       categories: DEFAULT_STUDENT_CATEGORIES,
       incomeCategories: [...DEFAULT_INCOME_CATEGORIES_LIST],
+      excludedSpendingCategories: [],
+      excludedSpendingTxIds: [],
+      netWorthExcludedAccountIds: [],
+      netWorthExcludeLent: false,
+      netWorthExcludeBorrowed: false,
       selectedMonth: getCurrentMonthString(),
       currentUserId: null,
       activeChannel: null,

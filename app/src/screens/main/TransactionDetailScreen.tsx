@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   Modal,
+  Switch,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -27,9 +28,14 @@ import {
   DEFAULT_BORROW_CATEGORIES,
 } from '../../utils/categoryIcons';
 import {
-  findPairedCreditCardPayment,
-  getCreditCardPaymentDisplayInfo,
+  findPairedInternalTransfer,
+  getInternalTransferDisplayInfo,
   isCreditCardPaymentTx,
+  isInternalTransferTx,
+  isSelfTransferTx,
+  isCategoryExcludedFromSpending,
+  isTxManuallyExcludedFromSpending,
+  isTxExcludedFromSpending,
 } from '../../utils/financeMath';
 import {
   getPersonNameFromTransaction,
@@ -54,12 +60,14 @@ export const TransactionDetailScreen = () => {
   const accounts = useFinanceStore((s) => s.accounts);
   const categories = useFinanceStore((s) => s.categories);
   const incomeCategories = useFinanceStore((s) => s.incomeCategories);
+  const excludedSpendingCategories = useFinanceStore((s) => s.excludedSpendingCategories);
+  const excludedSpendingTxIds = useFinanceStore((s) => s.excludedSpendingTxIds);
   const loans = useFinanceStore((s) => s.loans);
   const loanPayments = useFinanceStore((s) => s.loanPayments);
   const updateTransactionOptimistic = useFinanceStore((s) => s.updateTransactionOptimistic);
   const deleteTransactionOptimistic = useFinanceStore((s) => s.deleteTransactionOptimistic);
-  const updateCreditCardPaymentPair = useFinanceStore((s) => s.updateCreditCardPaymentPair);
-  const deleteCreditCardPaymentPair = useFinanceStore((s) => s.deleteCreditCardPaymentPair);
+  const updateTransferPair = useFinanceStore((s) => s.updateTransferPair);
+  const deleteTransferPair = useFinanceStore((s) => s.deleteTransferPair);
   const isMonthLocked = useFinanceStore((s) => s.isMonthLocked);
 
   const txMonth = useMemo(
@@ -91,24 +99,30 @@ export const TransactionDetailScreen = () => {
   const pairedSibling = useMemo(
     () =>
       transaction
-        ? findPairedCreditCardPayment(transaction, transactions, accounts)
+        ? findPairedInternalTransfer(transaction, transactions, accounts)
         : null,
     [transaction, transactions, accounts]
+  );
+  const isTransferPair = Boolean(
+    transaction && pairedSibling && isInternalTransferTx(transaction)
   );
   const isCardBillPair = Boolean(
     transaction && pairedSibling && isCreditCardPaymentTx(transaction)
   );
+  const isSelfTransferPair = Boolean(
+    transaction && pairedSibling && isSelfTransferTx(transaction)
+  );
   const bankLeg = useMemo(() => {
-    if (!transaction || !isCardBillPair || !pairedSibling) return null;
+    if (!transaction || !isTransferPair || !pairedSibling) return null;
     return transaction.type === 'expense' ? transaction : pairedSibling;
-  }, [transaction, isCardBillPair, pairedSibling]);
+  }, [transaction, isTransferPair, pairedSibling]);
   const cardLeg = useMemo(() => {
-    if (!transaction || !isCardBillPair || !pairedSibling) return null;
+    if (!transaction || !isTransferPair || !pairedSibling) return null;
     return transaction.type === 'income' ? transaction : pairedSibling;
-  }, [transaction, isCardBillPair, pairedSibling]);
+  }, [transaction, isTransferPair, pairedSibling]);
   const pairInfo = useMemo(() => {
     if (!bankLeg || !cardLeg) return null;
-    return getCreditCardPaymentDisplayInfo(bankLeg, cardLeg, accounts);
+    return getInternalTransferDisplayInfo(bankLeg, cardLeg, accounts);
   }, [bankLeg, cardLeg, accounts]);
 
   const linkedBorrow = useMemo(() => {
@@ -192,7 +206,10 @@ export const TransactionDetailScreen = () => {
   const [editCategory, setEditCategory] = useState(() => transaction?.category || '');
   const [editDate, setEditDate] = useState(() => transaction?.date || '');
   const [editNote, setEditNote] = useState(() =>
-    isCardBillPair ? pairInfo?.customNote || '' : transaction?.note || ''
+    isTransferPair ? pairInfo?.customNote || '' : transaction?.note || ''
+  );
+  const [editExcludeFromSpending, setEditExcludeFromSpending] = useState(() =>
+    transaction ? isTxManuallyExcludedFromSpending(transaction, excludedSpendingTxIds) : false
   );
 
   const startEditing = () => {
@@ -200,11 +217,14 @@ export const TransactionDetailScreen = () => {
     if (transaction) {
       setEditAmount(String(transaction.amount));
       setEditType(transaction.type);
-      setEditAccountId(isCardBillPair && bankLeg ? bankLeg.account_id || '' : transaction.account_id || '');
-      setEditToCardId(isCardBillPair && cardLeg ? cardLeg.account_id || '' : '');
+      setEditAccountId(isTransferPair && bankLeg ? bankLeg.account_id || '' : transaction.account_id || '');
+      setEditToCardId(isTransferPair && cardLeg ? cardLeg.account_id || '' : '');
       setEditCategory(transaction.category);
       setEditDate(transaction.date);
-      setEditNote(isCardBillPair ? pairInfo?.customNote || '' : transaction.note || '');
+      setEditNote(isTransferPair ? pairInfo?.customNote || '' : transaction.note || '');
+      setEditExcludeFromSpending(
+        isTxManuallyExcludedFromSpending(transaction, excludedSpendingTxIds)
+      );
     }
     setIsEditing(true);
   };
@@ -268,11 +288,12 @@ export const TransactionDetailScreen = () => {
   const isExpense = transaction.type === 'expense';
   const isBorrowTaken = transaction.type === 'borrow_taken';
   const isCardPaymentTx = isCreditCardPaymentTx(transaction);
+  const isInternalTransfer = isInternalTransferTx(transaction);
 
   let amountPrefix = '';
   let amountColor: string = colors.textPrimary;
 
-  if (isCardPaymentTx) {
+  if (isInternalTransfer) {
     amountPrefix = '⇄ ';
     amountColor = colors.textSecondary;
   } else if (isIncome || isBorrowTaken) {
@@ -331,14 +352,20 @@ export const TransactionDetailScreen = () => {
       return;
     }
     if (!editAccountId && !transaction.paid_by_friend) {
-      setErrorMessage(isCardBillPair ? 'Please select the paying Bank/Cash account' : 'Please select a payment account');
+      setErrorMessage(
+        isTransferPair ? 'Please select the source From account' : 'Please select a payment account'
+      );
       return;
     }
-    if (isCardBillPair && !editToCardId) {
-      setErrorMessage('Please select the Credit Card account');
+    if (isTransferPair && !editToCardId) {
+      setErrorMessage('Please select the destination To account');
       return;
     }
-    if (!editCategory.trim() && !isCardBillPair) {
+    if (isTransferPair && editAccountId === editToCardId) {
+      setErrorMessage('Source and destination accounts must be different');
+      return;
+    }
+    if (!editCategory.trim() && !isTransferPair) {
       setErrorMessage('Please select a category');
       return;
     }
@@ -362,12 +389,12 @@ export const TransactionDetailScreen = () => {
     setIsSaving(true);
 
     const res =
-      isCardBillPair && bankLeg && cardLeg
-        ? await updateCreditCardPaymentPair({
-            bankTxId: bankLeg.id,
-            cardTxId: cardLeg.id,
+      isTransferPair && bankLeg && cardLeg
+        ? await updateTransferPair({
+            fromTxId: bankLeg.id,
+            toTxId: cardLeg.id,
             fromAccountId: editAccountId,
-            creditCardId: editToCardId,
+            toAccountId: editToCardId,
             amount: numAmount,
             date: editDate.trim(),
             note: editNote.trim() || null,
@@ -379,6 +406,7 @@ export const TransactionDetailScreen = () => {
             category: editCategory.trim(),
             date: editDate.trim(),
             note: editNote.trim() || null,
+            exclude_from_spending: editType === 'expense' ? editExcludeFromSpending : false,
           });
 
     setIsSaving(false);
@@ -394,8 +422,8 @@ export const TransactionDetailScreen = () => {
   const handleDeleteConfirm = async () => {
     setIsDeleting(true);
     const res =
-      isCardBillPair && bankLeg && cardLeg
-        ? await deleteCreditCardPaymentPair(bankLeg.id, cardLeg.id)
+      isTransferPair && bankLeg && cardLeg
+        ? await deleteTransferPair(bankLeg.id, cardLeg.id)
         : await deleteTransactionOptimistic(transaction.id);
     setIsDeleting(false);
 
@@ -490,9 +518,9 @@ export const TransactionDetailScreen = () => {
                 <View
                   style={[
                     styles.heroTypeBadge,
-                    isCardPaymentTx && { backgroundColor: `${accent.hex}22` },
-                    !isCardPaymentTx && isIncome && { backgroundColor: `${accent.hex}22` },
-                    !isCardPaymentTx && isExpense && { backgroundColor: colors.alertMuted },
+                    isInternalTransfer && { backgroundColor: `${accent.hex}22` },
+                    !isInternalTransfer && isIncome && { backgroundColor: `${accent.hex}22` },
+                    !isInternalTransfer && isExpense && { backgroundColor: colors.alertMuted },
                     (transaction.type === 'borrow_given' || transaction.type === 'borrow_taken') && {
                       backgroundColor: colors.warningMuted,
                     },
@@ -501,15 +529,19 @@ export const TransactionDetailScreen = () => {
                   <Text
                     style={[
                       styles.heroTypeBadgeText,
-                      isCardPaymentTx && { color: accent.hex },
-                      !isCardPaymentTx && isIncome && { color: accent.hex },
-                      !isCardPaymentTx && isExpense && { color: colors.alert },
+                      isInternalTransfer && { color: accent.hex },
+                      !isInternalTransfer && isIncome && { color: accent.hex },
+                      !isInternalTransfer && isExpense && { color: colors.alert },
                       (transaction.type === 'borrow_given' || transaction.type === 'borrow_taken') && {
                         color: colors.warning,
                       },
                     ]}
                   >
-                    {isCardPaymentTx ? 'CARD BILL' : transaction.type.replace('_', ' ').toUpperCase()}
+                    {isCardPaymentTx
+                      ? 'CARD BILL'
+                      : isInternalTransfer
+                      ? 'TRANSFER'
+                      : transaction.type.replace('_', ' ').toUpperCase()}
                   </Text>
                 </View>
 
@@ -518,9 +550,33 @@ export const TransactionDetailScreen = () => {
                     {transaction.category}
                   </Text>
                 </View>
+
+                {isExpense &&
+                  !isInternalTransfer &&
+                  isTxExcludedFromSpending(transaction, {
+                    excludedCategories: excludedSpendingCategories,
+                    excludedTxIds: excludedSpendingTxIds,
+                  }) && (
+                    <View
+                      style={[
+                        styles.heroCategoryBadge,
+                        {
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          backgroundColor: colors.surfaceLight,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="eye-off-outline" size={12} color={colors.textMuted} />
+                      <Text style={[styles.heroCategoryText, { color: colors.textMuted }]}>
+                        Excluded from chart
+                      </Text>
+                    </View>
+                  )}
               </View>
 
-              {isCardBillPair && pairInfo ? (
+              {isTransferPair && pairInfo ? (
                 <Text style={styles.heroNoteTitle}>
                   {pairInfo.customNote ? `"${pairInfo.customNote}"` : pairInfo.routeLabel || pairInfo.title}
                 </Text>
@@ -565,8 +621,8 @@ export const TransactionDetailScreen = () => {
             <View style={styles.sectionCard}>
               <Text style={styles.sectionHeaderTitle}>TRANSACTION INFORMATION</Text>
 
-              {/* Payment Account / Linked Card Transfer */}
-              {isCardBillPair && pairInfo ? (
+              {/* Payment Account / Linked Transfer */}
+              {isTransferPair && pairInfo ? (
                 <>
                   <View style={styles.infoRow}>
                     <View style={styles.infoLabelGroup}>
@@ -575,10 +631,10 @@ export const TransactionDetailScreen = () => {
                       ) : (
                         <Ionicons name="wallet-outline" size={18} color={colors.textSecondary} />
                       )}
-                      <Text style={styles.infoLabel}>Paid From</Text>
+                      <Text style={styles.infoLabel}>{isCardBillPair ? 'Paid From' : 'Transferred From'}</Text>
                     </View>
                     <View style={styles.infoValueRight}>
-                      <Text style={styles.infoValuePrimary}>{pairInfo.fromAccount?.name || 'Bank / Cash'}</Text>
+                      <Text style={styles.infoValuePrimary}>{pairInfo.fromAccount?.name || 'Source Account'}</Text>
                       <View style={styles.accountTypeTag}>
                         <Text style={styles.accountTypeTagText}>
                           {pairInfo.fromAccount?.type ? pairInfo.fromAccount.type.toUpperCase() : 'SOURCE'}
@@ -596,12 +652,14 @@ export const TransactionDetailScreen = () => {
                       ) : (
                         <Ionicons name="card-outline" size={18} color={colors.textSecondary} />
                       )}
-                      <Text style={styles.infoLabel}>To Credit Card</Text>
+                      <Text style={styles.infoLabel}>{isCardBillPair ? 'To Credit Card' : 'Transferred To'}</Text>
                     </View>
                     <View style={styles.infoValueRight}>
-                      <Text style={styles.infoValuePrimary}>{pairInfo.toAccount?.name || 'Credit Card'}</Text>
+                      <Text style={styles.infoValuePrimary}>{pairInfo.toAccount?.name || 'Destination Account'}</Text>
                       <View style={styles.accountTypeTag}>
-                        <Text style={styles.accountTypeTagText}>CREDIT CARD</Text>
+                        <Text style={styles.accountTypeTagText}>
+                          {pairInfo.toAccount?.type ? pairInfo.toAccount.type.replace('_', ' ').toUpperCase() : 'DESTINATION'}
+                        </Text>
                       </View>
                     </View>
                   </View>
@@ -698,6 +756,8 @@ export const TransactionDetailScreen = () => {
                 <Text style={styles.infoValuePrimary}>
                   {isCardPaymentTx
                     ? 'Internal Card Bill Transfer (Excluded from Income/Spent)'
+                    : isInternalTransfer
+                    ? 'Self Transfer Between Sources (Excluded from Income/Spent)'
                     : isIncome
                     ? 'Inflow (Credited)'
                     : isExpense
@@ -732,6 +792,47 @@ export const TransactionDetailScreen = () => {
                   {transaction.note ? transaction.note : 'No notes attached to this transaction.'}
                 </Text>
               </View>
+
+              {isExpense && !isInternalTransfer && (
+                <>
+                  <View style={styles.divider} />
+                  <View style={styles.infoRow}>
+                    <View style={[styles.infoLabelGroup, { flex: 1, paddingRight: 10 }]}>
+                      <Ionicons name="pie-chart-outline" size={18} color={colors.textSecondary} />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.infoLabel}>Spending Chart &amp; Budget</Text>
+                        <Text style={styles.infoValueSecondary}>
+                          {isCategoryExcludedFromSpending(transaction.category, excludedSpendingCategories)
+                            ? `Hidden via category "${transaction.category}"`
+                            : isTxManuallyExcludedFromSpending(transaction, excludedSpendingTxIds)
+                            ? 'Excluded for this transaction'
+                            : 'Included in Spending chart & budget'}
+                        </Text>
+                      </View>
+                    </View>
+                    {!isLocked &&
+                      !isCategoryExcludedFromSpending(transaction.category, excludedSpendingCategories) && (
+                        <Switch
+                          value={isTxManuallyExcludedFromSpending(transaction, excludedSpendingTxIds)}
+                          onValueChange={async (val) => {
+                            const res = await updateTransactionOptimistic(transaction.id, {
+                              exclude_from_spending: val,
+                            });
+                            if (!res.success && res.error) {
+                              setErrorMessage(res.error);
+                            }
+                          }}
+                          trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                          thumbColor={
+                            isTxManuallyExcludedFromSpending(transaction, excludedSpendingTxIds)
+                              ? accent.hex
+                              : colors.textMuted
+                          }
+                        />
+                      )}
+                  </View>
+                </>
+              )}
             </View>
 
             {/* Person Transaction History & Net Ledger Card */}
@@ -1075,7 +1176,7 @@ export const TransactionDetailScreen = () => {
               />
             </View>
 
-            {!isCardBillPair && (
+            {!isTransferPair && (
               <>
                 {/* Transaction Type Selector */}
                 <View style={styles.formField}>
@@ -1121,7 +1222,11 @@ export const TransactionDetailScreen = () => {
             {/* Account Selector */}
             <View style={styles.formField}>
               <Text style={styles.formFieldLabel}>
-                {isCardBillPair ? 'PAY FROM (BANK / CASH)' : 'PAYMENT ACCOUNT'}
+                {isCardBillPair
+                  ? 'PAY FROM (BANK / CASH)'
+                  : isTransferPair
+                  ? 'TRANSFERRED FROM'
+                  : 'PAYMENT ACCOUNT'}
               </Text>
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
                 {(isCardBillPair ? accounts.filter((a) => a.type !== 'credit_card') : accounts).map((acc) => {
@@ -1153,11 +1258,16 @@ export const TransactionDetailScreen = () => {
               </ScrollView>
             </View>
 
-            {isCardBillPair ? (
+            {isTransferPair ? (
               <View style={styles.formField}>
-                <Text style={styles.formFieldLabel}>TO CREDIT CARD</Text>
+                <Text style={styles.formFieldLabel}>
+                  {isCardBillPair ? 'TO CREDIT CARD' : 'TRANSFERRED TO'}
+                </Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chipsRow}>
-                  {accounts.filter((a) => a.type === 'credit_card').map((acc) => {
+                  {(isCardBillPair
+                    ? accounts.filter((a) => a.type === 'credit_card')
+                    : accounts.filter((a) => a.id !== editAccountId)
+                  ).map((acc) => {
                     const active = editToCardId === acc.id;
                     return (
                       <TouchableOpacity
@@ -1261,6 +1371,36 @@ export const TransactionDetailScreen = () => {
               />
             </View>
 
+            {!isTransferPair && editType === 'expense' && (
+              <View style={[styles.excludeToggleRow, { borderColor: colors.border, backgroundColor: colors.surface }]}>
+                <View style={{ flex: 1, paddingRight: 12 }}>
+                  <Text style={[styles.excludeToggleTitle, { color: colors.textPrimary }]}>
+                    Exclude from Spending Graph
+                  </Text>
+                  <Text style={[styles.excludeToggleSub, { color: colors.textMuted }]}>
+                    {isCategoryExcludedFromSpending(editCategory, excludedSpendingCategories)
+                      ? `"${editCategory}" is already hidden from charts & budget`
+                      : 'Keep real account balance & Net Worth without skewing spending charts'}
+                  </Text>
+                </View>
+                <Switch
+                  value={
+                    isCategoryExcludedFromSpending(editCategory, excludedSpendingCategories)
+                      ? true
+                      : editExcludeFromSpending
+                  }
+                  disabled={isCategoryExcludedFromSpending(editCategory, excludedSpendingCategories)}
+                  onValueChange={setEditExcludeFromSpending}
+                  trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                  thumbColor={
+                    isCategoryExcludedFromSpending(editCategory, excludedSpendingCategories) || editExcludeFromSpending
+                      ? accent.hex
+                      : colors.textMuted
+                  }
+                />
+              </View>
+            )}
+
             {/* Save & Cancel Buttons */}
             <View style={styles.formActionButtonsRow}>
               <TouchableOpacity
@@ -1299,16 +1439,26 @@ export const TransactionDetailScreen = () => {
             </View>
 
             <Text style={styles.modalTitle}>
-              {isCardBillPair ? 'Delete Card Bill Payment?' : 'Delete Transaction?'}
+              {isCardBillPair
+                ? 'Delete Card Bill Payment?'
+                : isSelfTransferPair
+                ? 'Delete Transfer?'
+                : 'Delete Transaction?'}
             </Text>
             <Text style={styles.modalMessage}>
-              Are you sure you want to delete this {isCardBillPair ? 'credit card bill payment' : 'transaction'} for{' '}
+              Are you sure you want to delete this{' '}
+              {isCardBillPair
+                ? 'credit card bill payment'
+                : isSelfTransferPair
+                ? 'money transfer'
+                : 'transaction'}{' '}
+              for{' '}
               <Text style={{ fontWeight: '700', color: colors.textPrimary }}>
                 ₹{formattedAmount}
               </Text>
               ?{' '}
-              {isCardBillPair && pairInfo
-                ? `This will remove both linked entries (${pairInfo.fromAccount?.name || 'Source'} and ${pairInfo.toAccount?.name || 'Card'}) and reverse both balances.`
+              {isTransferPair && pairInfo
+                ? `This will remove both linked entries (${pairInfo.fromAccount?.name || 'Source'} and ${pairInfo.toAccount?.name || 'Destination'}) and reverse both balances.`
                 : 'This action will reverse your account balance and recalculate your budgets.'}
             </Text>
 
@@ -1735,6 +1885,24 @@ const getStyles = (colors: ThemeColors) =>
     color: colors.textInverse,
     fontSize: 14,
     fontWeight: '800',
+  },
+  excludeToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  excludeToggleTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  excludeToggleSub: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 2,
   },
   // Modal Styles
   modalBackdrop: {

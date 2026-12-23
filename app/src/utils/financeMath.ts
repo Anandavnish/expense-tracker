@@ -4,8 +4,10 @@
 import type {
   Account,
   Borrow,
+  BudgetSummary,
   Loan,
   LoanPayment,
+  MonthlySnapshot,
   Transaction,
   TransactionType,
 } from '../types/database';
@@ -191,27 +193,62 @@ export const parseBorrowDetails = (
   };
 };
 
+export interface SpendingExclusionFilter {
+  excludedCategories?: string[] | null;
+  excludedTxIds?: string[] | null;
+}
+
+export interface NetWorthFilterOptions {
+  excludedAccountIds?: string[] | null;
+  excludeLent?: boolean | null;
+  excludeBorrowed?: boolean | null;
+}
+
+export const isNetWorthFilterActive = (filter?: NetWorthFilterOptions | null): boolean => {
+  if (!filter) return false;
+  return (
+    Boolean(filter.excludedAccountIds && filter.excludedAccountIds.length > 0) ||
+    Boolean(filter.excludeLent) ||
+    Boolean(filter.excludeBorrowed)
+  );
+};
+
+export const filterAccountsForNetWorth = <T extends { id: string }>(
+  accounts: T[],
+  filter?: NetWorthFilterOptions | null
+): T[] => {
+  const excludedIds = filter?.excludedAccountIds;
+  if (!excludedIds || excludedIds.length === 0) return accounts;
+  const excludedSet = new Set(excludedIds);
+  return accounts.filter((a) => !excludedSet.has(a.id));
+};
+
 export const calculateNetWorth = (
   accounts: Account[],
   _borrows: Borrow[] = [],
   _transactions?: Transaction[],
   loans: Loan[] = [],
-  loanPayments: LoanPayment[] = []
+  loanPayments: LoanPayment[] = [],
+  netWorthFilter?: NetWorthFilterOptions | null
 ): number => {
-  const liquidTotal = accounts
+  const includedAccounts = filterAccountsForNetWorth(accounts, netWorthFilter);
+
+  const liquidTotal = includedAccounts
     .filter((a) => a.type === 'bank' || a.type === 'cash')
     .reduce((sum, a) => sum + getEffectiveAccountBalance(a), 0);
 
   let lentPaise = 0;
   let borrowedPaise = 0;
   for (const loan of loans) {
+    if (loan.type === 'lent' && netWorthFilter?.excludeLent) continue;
+    if (loan.type === 'borrowed' && netWorthFilter?.excludeBorrowed) continue;
     const out = calculateOutstanding(loan, loanPayments);
     const outPaise = toPaise(out);
     if (loan.type === 'lent') lentPaise += outPaise;
     else borrowedPaise += outPaise;
   }
 
-  const totalCreditDebt = accounts
+  const totalCreditDebt = includedAccounts
     .filter((a) => a.type === 'credit_card')
     .reduce((sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))), 0);
 
@@ -374,7 +411,7 @@ export const calculateCreditCardCycleDues = (
         unbilledNetSpend += amt;
       } else if (
         (tx.type === 'income' || tx.type === 'loan_repayment_received') &&
-        tx.category !== 'Credit Card Payment'
+        !isInternalTransferTx(tx)
       ) {
         unbilledNetSpend -= amt;
       }
@@ -595,17 +632,21 @@ export const calculateHistoricalNetWorth = (
   transactions: Transaction[] = [],
   month: string = getCurrentMonthString(),
   loans: Loan[] = [],
-  loanPayments: LoanPayment[] = []
+  loanPayments: LoanPayment[] = [],
+  netWorthFilter?: NetWorthFilterOptions | null
 ): number => {
   const currentMonth = getCurrentMonthString();
   if (month > currentMonth) {
     return 0;
   }
   if (month === currentMonth) {
-    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
+    return calculateNetWorth(accounts, [], transactions, loans, loanPayments, netWorthFilter);
   }
 
-  const historicalAccounts = getHistoricalAccountBalances(accounts, transactions, month);
+  const historicalAccounts = filterAccountsForNetWorth(
+    getHistoricalAccountBalances(accounts, transactions, month),
+    netWorthFilter
+  );
   const activeLoans = getHistoricalBorrows([], transactions, month, loans, loanPayments);
 
   const liquidTotal = historicalAccounts
@@ -615,9 +656,13 @@ export const calculateHistoricalNetWorth = (
   let lentPaise = 0;
   let borrowedPaise = 0;
   activeLoans.forEach((l) => {
-    const amtPaise = toPaise(Number(l.amount || 0));
-    if (l.type === 'borrowed') borrowedPaise += amtPaise;
-    else lentPaise += amtPaise;
+    if (l.type === 'borrowed') {
+      if (netWorthFilter?.excludeBorrowed) return;
+      borrowedPaise += toPaise(Number(l.amount || 0));
+    } else {
+      if (netWorthFilter?.excludeLent) return;
+      lentPaise += toPaise(Number(l.amount || 0));
+    }
   });
 
   const totalCreditDebt = historicalAccounts
@@ -627,11 +672,58 @@ export const calculateHistoricalNetWorth = (
   return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
 };
 
+export const calculateSnapshotNetWorth = (
+  snapshot: MonthlySnapshot,
+  netWorthFilter?: NetWorthFilterOptions | null
+): number => {
+  if (!isNetWorthFilterActive(netWorthFilter)) {
+    return Number(snapshot.net_worth || 0);
+  }
+  const excludedSet = new Set(netWorthFilter?.excludedAccountIds || []);
+  const includedAccounts = (snapshot.accounts_snapshot || []).filter((a) => !excludedSet.has(a.id));
+
+  const liquidTotal = includedAccounts
+    .filter((a) => a.type === 'bank' || a.type === 'cash')
+    .reduce((sum, a) => sum + Number(a.current_balance || 0), 0);
+
+  const totalCreditDebt = includedAccounts
+    .filter((a) => a.type === 'credit_card')
+    .reduce((sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))), 0);
+
+  let lentPaise = 0;
+  let borrowedPaise = 0;
+  for (const loan of snapshot.loans_snapshot || []) {
+    if (loan.type === 'borrowed') {
+      if (netWorthFilter?.excludeBorrowed) continue;
+      borrowedPaise += toPaise(Number(loan.amount || 0));
+    } else {
+      if (netWorthFilter?.excludeLent) continue;
+      lentPaise += toPaise(Number(loan.amount || 0));
+    }
+  }
+
+  return liquidTotal + fromPaise(lentPaise) - fromPaise(borrowedPaise) - totalCreditDebt;
+};
+
 export const CREDIT_CARD_PAYMENT_CATEGORY = 'Credit Card Payment';
+export const SELF_TRANSFER_CATEGORY = 'Self Transfer';
 
 export const isCreditCardPaymentTx = (
   tx: Pick<Transaction, 'category'> | null | undefined
 ): boolean => (tx?.category || '').trim().toLowerCase() === 'credit card payment';
+
+export const isSelfTransferTx = (
+  tx: Pick<Transaction, 'category'> | null | undefined
+): boolean => (tx?.category || '').trim().toLowerCase() === 'self transfer';
+
+export const isInternalTransferTx = (
+  tx: Pick<Transaction, 'category'> | null | undefined
+): boolean => isCreditCardPaymentTx(tx) || isSelfTransferTx(tx);
+
+export const isReservedTransferCategory = (category?: string | null): boolean => {
+  const lower = (category || '').trim().toLowerCase();
+  return lower === 'credit card payment' || lower === 'self transfer';
+};
 
 export const DEFAULT_INCOME_CATEGORIES_LIST: string[] = [
   'Pocket Money',
@@ -666,6 +758,7 @@ export const mergeIncomeCategoriesWithDefaults = (
     if (
       !clean ||
       lower === 'credit card payment' ||
+      lower === 'self transfer' ||
       lower === 'overall budget' ||
       lower === 'uncategorized'
     ) {
@@ -698,12 +791,19 @@ export interface CreditCardPaymentPair {
   cardTx: Transaction;
 }
 
+export interface InternalTransferPair {
+  fromTx: Transaction;
+  toTx: Transaction;
+  kind: 'cc_payment' | 'self_transfer';
+}
+
 export interface CollapsedTransactionEntry {
   transaction: Transaction;
   pairedTransaction?: Transaction;
 }
 
 const AUTO_CC_NOTE_RE = /^(?:Bill payment (?:to|from) .+|CC Bill Payment|Payment received)$/i;
+const AUTO_SELF_TRANSFER_NOTE_RE = /^(?:Transfer (?:to|from) .+|Self Transfer|Transfer received)$/i;
 
 export const isAutoGeneratedCardBillNote = (note?: string | null): boolean => {
   const clean = (note || '').trim();
@@ -711,10 +811,151 @@ export const isAutoGeneratedCardBillNote = (note?: string | null): boolean => {
   return AUTO_CC_NOTE_RE.test(clean);
 };
 
+export const isAutoGeneratedTransferNote = (note?: string | null): boolean => {
+  const clean = (note || '').trim();
+  if (!clean) return true;
+  return AUTO_CC_NOTE_RE.test(clean) || AUTO_SELF_TRANSFER_NOTE_RE.test(clean);
+};
+
 /**
- * Deterministically pairs outgoing Bank/Cash 'Credit Card Payment' expenses with their
- * corresponding incoming Credit Card 'Credit Card Payment' entries.
+ * Deterministically pairs outgoing 'expense' legs with their matching incoming 'income' legs
+ * for both Credit Card Payments ('Credit Card Payment') and Self Transfers ('Self Transfer').
+ * Credit Card Payments only pair with Credit Card Payments, and Self Transfers only pair with Self Transfers.
  */
+export const buildInternalTransferPairIndex = (
+  transactions: Transaction[],
+  accounts: Account[] = []
+): {
+  partnerByTxId: Map<string, Transaction>;
+  pairs: InternalTransferPair[];
+} => {
+  const accountById = new Map<string, Account>();
+  accounts.forEach((a) => accountById.set(a.id, a));
+
+  const ccExpenseLegs: Transaction[] = [];
+  const ccIncomeLegs: Transaction[] = [];
+  const selfExpenseLegs: Transaction[] = [];
+  const selfIncomeLegs: Transaction[] = [];
+
+  for (const tx of transactions) {
+    if (isCreditCardPaymentTx(tx)) {
+      if (tx.type === 'expense') ccExpenseLegs.push(tx);
+      else if (tx.type === 'income') ccIncomeLegs.push(tx);
+    } else if (isSelfTransferTx(tx)) {
+      if (tx.type === 'expense') selfExpenseLegs.push(tx);
+      else if (tx.type === 'income') selfIncomeLegs.push(tx);
+    }
+  }
+
+  const MAX_PAIR_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+  const partnerByTxId = new Map<string, Transaction>();
+  const pairs: InternalTransferPair[] = [];
+
+  const pairBucket = (
+    expenseLegs: Transaction[],
+    incomeLegs: Transaction[],
+    kind: 'cc_payment' | 'self_transfer'
+  ) => {
+    type Candidate = {
+      fromIdx: number;
+      toIdx: number;
+      score: number;
+      timeDiffMs: number;
+    };
+    const candidates: Candidate[] = [];
+
+    for (let i = 0; i < expenseLegs.length; i++) {
+      const exp = expenseLegs[i];
+      const expDate = (exp.date || '').slice(0, 10);
+      const expPaise = toPaise(Number(exp.amount || 0));
+      if (!expDate || expPaise <= 0) continue;
+
+      const expAcc = exp.account_id ? accountById.get(exp.account_id) : undefined;
+      const expTime = exp.created_at ? new Date(exp.created_at).getTime() : NaN;
+
+      for (let j = 0; j < incomeLegs.length; j++) {
+        const inc = incomeLegs[j];
+        const incDate = (inc.date || '').slice(0, 10);
+        if (expDate !== incDate) continue;
+        if (toPaise(Number(inc.amount || 0)) !== expPaise) continue;
+        if (exp.account_id && inc.account_id && exp.account_id === inc.account_id) continue;
+
+        const incAcc = inc.account_id ? accountById.get(inc.account_id) : undefined;
+        if (kind === 'cc_payment') {
+          if (expAcc && expAcc.type === 'credit_card') continue;
+          if (incAcc && incAcc.type !== 'credit_card') continue;
+        }
+
+        const incTime = inc.created_at ? new Date(inc.created_at).getTime() : NaN;
+        const timeDiffMs =
+          !isNaN(expTime) && !isNaN(incTime) ? Math.abs(expTime - incTime) : 0;
+
+        const expNote = (exp.note || '').trim().toLowerCase();
+        const incNote = (inc.note || '').trim().toLowerCase();
+        const expAccName = (expAcc?.name || '').trim().toLowerCase();
+        const incAccName = (incAcc?.name || '').trim().toLowerCase();
+
+        const mentionsTarget = Boolean(incAccName && expNote.includes(incAccName));
+        const mentionsSource = Boolean(expAccName && incNote.includes(expAccName));
+        const sameCustomNote =
+          Boolean(expNote) &&
+          expNote === incNote &&
+          !isAutoGeneratedTransferNote(expNote);
+        const sameExplicitTxTime = Boolean(
+          exp.transaction_time &&
+            inc.transaction_time &&
+            exp.transaction_time === inc.transaction_time
+        );
+
+        if (
+          timeDiffMs > MAX_PAIR_WINDOW_MS &&
+          !(mentionsTarget && mentionsSource) &&
+          !sameCustomNote
+        ) {
+          continue;
+        }
+
+        let score = 0;
+        if (kind === 'cc_payment') {
+          if (incAcc?.type === 'credit_card') score += 20;
+          if (expAcc && expAcc.type !== 'credit_card') score += 20;
+        } else {
+          if (expAcc && incAcc) score += 20;
+        }
+        if (mentionsTarget) score += 30;
+        if (mentionsSource) score += 30;
+        if (sameCustomNote) score += 25;
+        if (sameExplicitTxTime) score += 15;
+        // Prefer closer creation timestamps
+        score -= Math.min(19, Math.floor(timeDiffMs / 1000));
+
+        candidates.push({ fromIdx: i, toIdx: j, score, timeDiffMs });
+      }
+    }
+
+    candidates.sort((a, b) => b.score - a.score || a.timeDiffMs - b.timeDiffMs);
+
+    const usedFrom = new Set<number>();
+    const usedTo = new Set<number>();
+
+    for (const c of candidates) {
+      if (usedFrom.has(c.fromIdx) || usedTo.has(c.toIdx)) continue;
+      usedFrom.add(c.fromIdx);
+      usedTo.add(c.toIdx);
+      const fromTx = expenseLegs[c.fromIdx];
+      const toTx = incomeLegs[c.toIdx];
+      partnerByTxId.set(fromTx.id, toTx);
+      partnerByTxId.set(toTx.id, fromTx);
+      pairs.push({ fromTx, toTx, kind });
+    }
+  };
+
+  pairBucket(ccExpenseLegs, ccIncomeLegs, 'cc_payment');
+  pairBucket(selfExpenseLegs, selfIncomeLegs, 'self_transfer');
+
+  return { partnerByTxId, pairs };
+};
+
 export const buildCreditCardPaymentPairIndex = (
   transactions: Transaction[],
   accounts: Account[] = []
@@ -722,100 +963,24 @@ export const buildCreditCardPaymentPairIndex = (
   partnerByTxId: Map<string, Transaction>;
   pairs: CreditCardPaymentPair[];
 } => {
-  const accountById = new Map<string, Account>();
-  accounts.forEach((a) => accountById.set(a.id, a));
-
-  const ccExpenseLegs: Transaction[] = [];
-  const ccIncomeLegs: Transaction[] = [];
-
-  for (const tx of transactions) {
-    if (!isCreditCardPaymentTx(tx)) continue;
-    if (tx.type === 'expense') ccExpenseLegs.push(tx);
-    else if (tx.type === 'income') ccIncomeLegs.push(tx);
-  }
-
-  type Candidate = {
-    bankIdx: number;
-    cardIdx: number;
-    score: number;
-    timeDiffMs: number;
+  const { partnerByTxId, pairs } = buildInternalTransferPairIndex(
+    transactions.filter((t) => isCreditCardPaymentTx(t)),
+    accounts
+  );
+  return {
+    partnerByTxId,
+    pairs: pairs.map((p) => ({ bankTx: p.fromTx, cardTx: p.toTx })),
   };
+};
 
-  const candidates: Candidate[] = [];
-  const MAX_PAIR_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-
-  for (let i = 0; i < ccExpenseLegs.length; i++) {
-    const exp = ccExpenseLegs[i];
-    const expDate = (exp.date || '').slice(0, 10);
-    const expPaise = toPaise(Number(exp.amount || 0));
-    if (!expDate || expPaise <= 0) continue;
-
-    const expAcc = exp.account_id ? accountById.get(exp.account_id) : undefined;
-    const expTime = exp.created_at ? new Date(exp.created_at).getTime() : NaN;
-
-    for (let j = 0; j < ccIncomeLegs.length; j++) {
-      const inc = ccIncomeLegs[j];
-      const incDate = (inc.date || '').slice(0, 10);
-      if (expDate !== incDate) continue;
-      if (toPaise(Number(inc.amount || 0)) !== expPaise) continue;
-      if (exp.account_id && inc.account_id && exp.account_id === inc.account_id) continue;
-
-      const incAcc = inc.account_id ? accountById.get(inc.account_id) : undefined;
-      if (expAcc && expAcc.type === 'credit_card') continue;
-      if (incAcc && incAcc.type !== 'credit_card') continue;
-
-      const incTime = inc.created_at ? new Date(inc.created_at).getTime() : NaN;
-      const timeDiffMs =
-        !isNaN(expTime) && !isNaN(incTime) ? Math.abs(expTime - incTime) : 0;
-
-      const expNote = (exp.note || '').trim().toLowerCase();
-      const incNote = (inc.note || '').trim().toLowerCase();
-      const expAccName = (expAcc?.name || '').trim().toLowerCase();
-      const incAccName = (incAcc?.name || '').trim().toLowerCase();
-
-      const mentionsTarget = Boolean(incAccName && expNote.includes(incAccName));
-      const mentionsSource = Boolean(expAccName && incNote.includes(expAccName));
-      const sameCustomNote =
-        Boolean(expNote) &&
-        expNote === incNote &&
-        !isAutoGeneratedCardBillNote(expNote);
-
-      if (timeDiffMs > MAX_PAIR_WINDOW_MS && !(mentionsTarget && mentionsSource) && !sameCustomNote) {
-        continue;
-      }
-
-      let score = 0;
-      if (incAcc?.type === 'credit_card') score += 20;
-      if (expAcc && expAcc.type !== 'credit_card') score += 20;
-      if (mentionsTarget) score += 30;
-      if (mentionsSource) score += 30;
-      if (sameCustomNote) score += 25;
-      // Prefer closer creation timestamps
-      score -= Math.min(19, Math.floor(timeDiffMs / 1000));
-
-      candidates.push({ bankIdx: i, cardIdx: j, score, timeDiffMs });
-    }
-  }
-
-  candidates.sort((a, b) => b.score - a.score || a.timeDiffMs - b.timeDiffMs);
-
-  const usedBank = new Set<number>();
-  const usedCard = new Set<number>();
-  const partnerByTxId = new Map<string, Transaction>();
-  const pairs: CreditCardPaymentPair[] = [];
-
-  for (const c of candidates) {
-    if (usedBank.has(c.bankIdx) || usedCard.has(c.cardIdx)) continue;
-    usedBank.add(c.bankIdx);
-    usedCard.add(c.cardIdx);
-    const bankTx = ccExpenseLegs[c.bankIdx];
-    const cardTx = ccIncomeLegs[c.cardIdx];
-    partnerByTxId.set(bankTx.id, cardTx);
-    partnerByTxId.set(cardTx.id, bankTx);
-    pairs.push({ bankTx, cardTx });
-  }
-
-  return { partnerByTxId, pairs };
+export const findPairedInternalTransfer = (
+  tx: Transaction,
+  transactions: Transaction[],
+  accounts: Account[] = []
+): Transaction | null => {
+  if (!isInternalTransferTx(tx)) return null;
+  const { partnerByTxId } = buildInternalTransferPairIndex(transactions, accounts);
+  return partnerByTxId.get(tx.id) || null;
 };
 
 export const findPairedCreditCardPayment = (
@@ -824,19 +989,19 @@ export const findPairedCreditCardPayment = (
   accounts: Account[] = []
 ): Transaction | null => {
   if (!isCreditCardPaymentTx(tx)) return null;
-  const { partnerByTxId } = buildCreditCardPaymentPairIndex(transactions, accounts);
-  return partnerByTxId.get(tx.id) || null;
+  return findPairedInternalTransfer(tx, transactions, accounts);
 };
 
 /**
- * Collapses paired Bank+Card 'Credit Card Payment' rows into single entries for unified feeds.
- * Always emits the outgoing bank/cash leg as `transaction` with `pairedTransaction` set to the card leg.
+ * Collapses paired internal transfer rows ('Credit Card Payment' and 'Self Transfer') into single
+ * entries for unified feeds. Always emits the outgoing leg as `transaction` with `pairedTransaction`
+ * set to the incoming destination leg.
  */
-export const collapseCreditCardPaymentPairs = (
+export const collapseInternalTransferPairs = (
   transactions: Transaction[],
   accounts: Account[] = []
 ): CollapsedTransactionEntry[] => {
-  const { partnerByTxId } = buildCreditCardPaymentPairIndex(transactions, accounts);
+  const { partnerByTxId } = buildInternalTransferPairIndex(transactions, accounts);
   const emittedPairIds = new Set<string>();
   const result: CollapsedTransactionEntry[] = [];
 
@@ -851,17 +1016,19 @@ export const collapseCreditCardPaymentPairs = (
       continue;
     }
 
-    const bankTx = tx.type === 'expense' ? tx : partner;
-    const cardTx = tx.type === 'expense' ? partner : tx;
-    emittedPairIds.add(bankTx.id);
-    emittedPairIds.add(cardTx.id);
-    result.push({ transaction: bankTx, pairedTransaction: cardTx });
+    const fromTx = tx.type === 'expense' ? tx : partner;
+    const toTx = tx.type === 'expense' ? partner : tx;
+    emittedPairIds.add(fromTx.id);
+    emittedPairIds.add(toTx.id);
+    result.push({ transaction: fromTx, pairedTransaction: toTx });
   }
 
   return result;
 };
 
-export const getCreditCardPaymentDisplayInfo = (
+export const collapseCreditCardPaymentPairs = collapseInternalTransferPairs;
+
+export const getInternalTransferDisplayInfo = (
   tx: Transaction,
   pairedTx: Transaction | undefined,
   accounts: Account[]
@@ -871,23 +1038,43 @@ export const getCreditCardPaymentDisplayInfo = (
   fromAccount: Account | undefined;
   toAccount: Account | undefined;
   customNote: string | null;
+  isCardBill: boolean;
 } => {
-  const bankTx = tx.type === 'expense' ? tx : pairedTx;
-  const cardTx = tx.type === 'income' ? tx : pairedTx;
-  const fromAccount = bankTx?.account_id ? accounts.find((a) => a.id === bankTx.account_id) : undefined;
-  const toAccount = cardTx?.account_id ? accounts.find((a) => a.id === cardTx.account_id) : undefined;
+  const isCardBill = isCreditCardPaymentTx(tx) || isCreditCardPaymentTx(pairedTx);
+  const fromTx = tx.type === 'expense' ? tx : pairedTx;
+  const toTx = tx.type === 'income' ? tx : pairedTx;
+  const fromAccount = fromTx?.account_id ? accounts.find((a) => a.id === fromTx.account_id) : undefined;
+  const toAccount = toTx?.account_id ? accounts.find((a) => a.id === toTx.account_id) : undefined;
 
-  const candidateNote = [bankTx?.note, cardTx?.note].find(
-    (n) => n && n.trim().length > 0 && !isAutoGeneratedCardBillNote(n)
+  const candidateNote = [fromTx?.note, toTx?.note].find(
+    (n) => n && n.trim().length > 0 && !isAutoGeneratedTransferNote(n)
   );
   const customNote = candidateNote ? candidateNote.trim() : null;
 
   const fromName = fromAccount?.name || null;
   const toName = toAccount?.name || null;
   const routeLabel =
-    fromName && toName ? `${fromName} → ${toName}` : toName ? `To ${toName}` : fromName ? `From ${fromName}` : null;
+    fromName && toName
+      ? `${fromName} → ${toName}`
+      : toName
+      ? `To ${toName}`
+      : fromName
+      ? `From ${fromName}`
+      : null;
 
-  const title = customNote || (toName ? `Card Bill • ${toName}` : 'Credit Card Payment');
+  const title =
+    customNote ||
+    (isCardBill
+      ? toName
+        ? `Card Bill • ${toName}`
+        : 'Credit Card Payment'
+      : fromName && toName
+      ? 'Self Transfer'
+      : toName
+      ? `Transfer to ${toName}`
+      : fromName
+      ? `Transfer from ${fromName}`
+      : 'Self Transfer');
 
   return {
     title,
@@ -895,13 +1082,226 @@ export const getCreditCardPaymentDisplayInfo = (
     fromAccount,
     toAccount,
     customNote,
+    isCardBill,
   };
 };
 
+export const getCreditCardPaymentDisplayInfo = getInternalTransferDisplayInfo;
+
+export const isCategoryExcludedFromSpending = (
+  category?: string | null,
+  excludedCategories?: string[] | null
+): boolean => {
+  if (!category || !excludedCategories || excludedCategories.length === 0) return false;
+  const clean = category.trim().toLowerCase();
+  if (!clean) return false;
+  return excludedCategories.some((c) => c.trim().toLowerCase() === clean);
+};
+
+export const isTxManuallyExcludedFromSpending = (
+  tx: Pick<Transaction, 'id' | 'exclude_from_spending'> | null | undefined,
+  excludedTxIds?: string[] | null
+): boolean => {
+  if (!tx) return false;
+  if (tx.exclude_from_spending === true) return true;
+  if (tx.id && excludedTxIds && excludedTxIds.length > 0) {
+    return excludedTxIds.includes(tx.id);
+  }
+  return false;
+};
+
+export const isTxExcludedFromSpending = (
+  tx: Pick<Transaction, 'id' | 'category' | 'exclude_from_spending'> | null | undefined,
+  filter?: SpendingExclusionFilter | null
+): boolean => {
+  if (!tx) return false;
+  if (isInternalTransferTx(tx)) return true;
+  if (isTxManuallyExcludedFromSpending(tx, filter?.excludedTxIds)) return true;
+  if (isCategoryExcludedFromSpending(tx.category, filter?.excludedCategories)) return true;
+  return false;
+};
+
+export const computeMonthSpendingBreakdown = (params: {
+  transactions: Transaction[];
+  categories: string[];
+  budgetSummaries?: BudgetSummary[];
+  month: string;
+  filter?: SpendingExclusionFilter | null;
+  includeExcluded?: boolean;
+}): {
+  categorySpendingMap: Record<string, number>;
+  excludedCategorySpendingMap: Record<string, number>;
+  excludedTotal: number;
+  excludedTxCount: number;
+  excludedCategoryNames: string[];
+  includedExpenseTotal: number;
+  rawExpenseTotal: number;
+} => {
+  const {
+    transactions,
+    categories,
+    budgetSummaries = [],
+    month,
+    filter,
+    includeExcluded = false,
+  } = params;
+
+  const categorySpendingMap: Record<string, number> = {};
+  const excludedCategorySpendingMap: Record<string, number> = {};
+  const canonicalByLower: Record<string, string> = {};
+
+  categories
+    .filter((cat) => !isReservedTransferCategory(cat))
+    .forEach((cat) => {
+      const clean = cat.trim();
+      if (!clean) return;
+      categorySpendingMap[clean] = 0;
+      canonicalByLower[clean.toLowerCase()] = clean;
+    });
+
+  const resolveKey = (rawCat: string) => {
+    const clean = rawCat.trim() || 'Other';
+    return canonicalByLower[clean.toLowerCase()] || clean;
+  };
+
+  const monthOperatingExpenses = transactions.filter(
+    (tx) =>
+      tx.type === 'expense' &&
+      !isInternalTransferTx(tx) &&
+      (tx.date || '').startsWith(month)
+  );
+
+  let rawExpensePaise = 0;
+  let excludedPaise = 0;
+  let excludedTxCount = 0;
+  const excludedCategorySet = new Set<string>();
+  const excludedCategoryNames: string[] = [];
+
+  for (const tx of monthOperatingExpenses) {
+    const amt = Number(tx.amount || 0);
+    const amtPaise = toPaise(amt);
+    if (amtPaise <= 0) continue;
+
+    rawExpensePaise += amtPaise;
+    const key = resolveKey(tx.category || 'Other');
+    const excluded = isTxExcludedFromSpending(tx, filter);
+
+    if (excluded) {
+      excludedPaise += amtPaise;
+      excludedTxCount += 1;
+      excludedCategorySpendingMap[key] = (excludedCategorySpendingMap[key] || 0) + amt;
+      const lowerKey = key.toLowerCase();
+      if (!excludedCategorySet.has(lowerKey)) {
+        excludedCategorySet.add(lowerKey);
+        excludedCategoryNames.push(key);
+      }
+      if (!includeExcluded) {
+        continue;
+      }
+    }
+
+    categorySpendingMap[key] = (categorySpendingMap[key] || 0) + amt;
+  }
+
+  // Fallback for historical months whose transactions were outside the fetched window
+  if (monthOperatingExpenses.length === 0 && budgetSummaries.length > 0) {
+    budgetSummaries.forEach((bs) => {
+      if (
+        bs.category &&
+        bs.month === month &&
+        !isReservedTransferCategory(bs.category)
+      ) {
+        const key = resolveKey(bs.category);
+        const spent = Number(bs.spent || 0);
+        const isCatExcluded = isCategoryExcludedFromSpending(key, filter?.excludedCategories);
+        if (isCatExcluded) {
+          excludedPaise += toPaise(spent);
+          excludedCategorySpendingMap[key] = spent;
+          const lowerKey = key.toLowerCase();
+          if (!excludedCategorySet.has(lowerKey) && spent > 0) {
+            excludedCategorySet.add(lowerKey);
+            excludedCategoryNames.push(key);
+          }
+          if (!includeExcluded) return;
+        }
+        categorySpendingMap[key] = spent;
+      }
+    });
+  }
+
+  const includedPaise = Math.max(0, rawExpensePaise - excludedPaise);
+
+  return {
+    categorySpendingMap,
+    excludedCategorySpendingMap,
+    excludedTotal: fromPaise(excludedPaise),
+    excludedTxCount,
+    excludedCategoryNames,
+    includedExpenseTotal: fromPaise(includedPaise),
+    rawExpenseTotal: fromPaise(rawExpensePaise),
+  };
+};
+
+export const recomputeBudgetSummariesWithFilters = (
+  summaries: BudgetSummary[],
+  transactions: Transaction[],
+  month: string,
+  filter?: SpendingExclusionFilter | null
+): BudgetSummary[] => {
+  if (!summaries || summaries.length === 0) return summaries;
+  const monthOperatingExpenses = (transactions || []).filter(
+    (t) =>
+      t.type === 'expense' &&
+      !isInternalTransferTx(t) &&
+      (t.date || '').startsWith(month)
+  );
+  if (monthOperatingExpenses.length === 0) return summaries;
+
+  const overallSpent = fromPaise(
+    monthOperatingExpenses
+      .filter((t) => !isTxExcludedFromSpending(t, filter))
+      .reduce((sum, t) => sum + toPaise(Number(t.amount || 0)), 0)
+  );
+
+  return summaries.map((bs) => {
+    if (bs.month !== month) return bs;
+    const limit = Number(bs.monthly_limit || 0);
+    if (bs.category === null) {
+      return {
+        ...bs,
+        spent: overallSpent,
+        remaining: limit - overallSpent,
+        spent_percentage: limit > 0 ? Math.round((overallSpent / limit) * 100) : 0,
+      };
+    }
+
+    const catLower = bs.category.trim().toLowerCase();
+    const catSpent = fromPaise(
+      monthOperatingExpenses
+        .filter(
+          (t) =>
+            (t.category || '').trim().toLowerCase() === catLower &&
+            !isTxManuallyExcludedFromSpending(t, filter?.excludedTxIds)
+        )
+        .reduce((sum, t) => sum + toPaise(Number(t.amount || 0)), 0)
+    );
+    return {
+      ...bs,
+      spent: catSpent,
+      remaining: limit - catSpent,
+      spent_percentage: limit > 0 ? Math.round((catSpent / limit) * 100) : 0,
+    };
+  });
+};
+
 /**
- * Computes operating Income & Expense totals excluding 'Credit Card Payment' internal debt settlements.
+ * Computes operating Income & Expense totals excluding internal transfers ('Credit Card Payment' & 'Self Transfer'),
+ * and optionally excluding hidden categories / per-transaction exclusions for spending metrics.
  */
-export const computeCashflowTotals = (transactions: Transaction[]) => {
+export const computeCashflowTotals = (
+  transactions: Transaction[],
+  filter?: SpendingExclusionFilter | null
+) => {
   let totalIncome = 0;
   let totalExpense = 0;
   let totalLent = 0;
@@ -909,10 +1309,13 @@ export const computeCashflowTotals = (transactions: Transaction[]) => {
 
   for (const tx of transactions) {
     const amt = Number(tx.amount || 0);
-    if (isCreditCardPaymentTx(tx)) continue;
+    if (isInternalTransferTx(tx)) continue;
     if (tx.type === 'income') totalIncome += amt;
-    else if (tx.type === 'expense') totalExpense += amt;
-    else if (tx.type === 'borrow_given') totalLent += amt;
+    else if (tx.type === 'expense') {
+      if (!filter || !isTxExcludedFromSpending(tx, filter)) {
+        totalExpense += amt;
+      }
+    } else if (tx.type === 'borrow_given') totalLent += amt;
     else if (tx.type === 'borrow_taken') totalBorrowed += amt;
   }
 

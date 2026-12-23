@@ -21,6 +21,9 @@ import {
   Trash2,
   PieChart,
   Lock,
+  SlidersHorizontal,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { useFinanceStore } from '../store/financeStore';
 import { useAuthStore } from '../store/authStore';
@@ -48,6 +51,15 @@ import {
   calculateCreditCardCycleDues,
   calculateAggregateCreditCycleDues,
   parseBorrowDetails,
+  isInternalTransferTx,
+  isReservedTransferCategory,
+  computeMonthSpendingBreakdown,
+  isCategoryExcludedFromSpending,
+  filterAccountsForNetWorth,
+  isNetWorthFilterActive,
+  calculateSnapshotNetWorth,
+  type SpendingExclusionFilter,
+  type NetWorthFilterOptions,
 } from '@shared/utils/financeMath';
 import { formatLocalDate, toPaise, fromPaise } from '@shared/utils/loans';
 import { checkAiOverviewGate, buildSpendingOverviewSummary } from '@shared/utils/aiOverview';
@@ -74,6 +86,13 @@ export const DashboardPage: React.FC = () => {
     setBudgetOptimistic,
     deleteBudgetOptimistic,
     isMonthLocked,
+    excludedSpendingCategories,
+    excludedSpendingTxIds,
+    netWorthExcludedAccountIds,
+    netWorthExcludeLent,
+    netWorthExcludeBorrowed,
+    setNetWorthFilter,
+    resetNetWorthFilters,
   } = useFinanceStore();
 
   // Modals State
@@ -99,6 +118,8 @@ export const DashboardPage: React.FC = () => {
   const [aiLoading, setAiLoading] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
   const [unlockModalOpen, setUnlockModalOpen] = useState(false);
+  const [showExcludedSpending, setShowExcludedSpending] = useState(false);
+  const [netWorthCustomizeOpen, setNetWorthCustomizeOpen] = useState(false);
 
   const currentMonthStr = getCurrentMonthString();
   const isPastMonth = selectedMonth < currentMonthStr;
@@ -154,28 +175,10 @@ export const DashboardPage: React.FC = () => {
     () => liquidAccounts.reduce((sum, a) => sum + Number(a.current_balance || 0), 0),
     [liquidAccounts]
   );
-  const totalCreditLimit = useMemo(
-    () => creditAccounts.reduce((sum, a) => sum + Number(a.credit_limit || 0), 0),
-    [creditAccounts]
-  );
   const totalCreditDebt = useMemo(
     () => creditAccounts.reduce((sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))), 0),
     [creditAccounts]
   );
-  const totalAvailCredit = Math.max(0, totalCreditLimit - totalCreditDebt);
-
-  const creditCycleDues = useMemo(() => {
-    if (isFutureMonth) {
-      return { totalDues: 0, billedDues: 0, unbilledDues: 0, nearestDueDays: null, hasBilledDues: false, isSplitActive: false, isOverdue: false };
-    }
-    let refDate: string | undefined;
-    if (isPastMonth) {
-      const [yStr, mStr] = selectedMonth.split('-');
-      const lastDay = new Date(parseInt(yStr, 10), parseInt(mStr, 10), 0).getDate();
-      refDate = `${selectedMonth}-${String(lastDay).padStart(2, '0')}`;
-    }
-    return calculateAggregateCreditCycleDues(creditAccounts, transactions, refDate);
-  }, [creditAccounts, transactions, isFutureMonth, isPastMonth, selectedMonth]);
 
   // Effective Loans & Borrows
   const effectiveBorrows = useMemo(() => {
@@ -242,14 +245,93 @@ export const DashboardPage: React.FC = () => {
     };
   }, [effectiveBorrows, transactions]);
 
+  const netWorthFilter = useMemo<NetWorthFilterOptions>(
+    () => ({
+      excludedAccountIds: netWorthExcludedAccountIds,
+      excludeLent: netWorthExcludeLent,
+      excludeBorrowed: netWorthExcludeBorrowed,
+    }),
+    [netWorthExcludedAccountIds, netWorthExcludeLent, netWorthExcludeBorrowed]
+  );
+
+  const hasNetWorthFilter = useMemo(
+    () => isNetWorthFilterActive(netWorthFilter),
+    [netWorthFilter]
+  );
+
+  const netWorthExcludedCount = useMemo(() => {
+    const accCount = accounts.filter((a) => netWorthExcludedAccountIds.includes(a.id)).length;
+    return accCount + (netWorthExcludeLent ? 1 : 0) + (netWorthExcludeBorrowed ? 1 : 0);
+  }, [accounts, netWorthExcludedAccountIds, netWorthExcludeLent, netWorthExcludeBorrowed]);
+
+  const spendingFilter = useMemo<SpendingExclusionFilter>(
+    () => ({
+      excludedCategories: excludedSpendingCategories,
+      excludedTxIds: excludedSpendingTxIds,
+    }),
+    [excludedSpendingCategories, excludedSpendingTxIds]
+  );
+
+  const netWorthAccounts = useMemo(
+    () => filterAccountsForNetWorth(effectiveAccounts, netWorthFilter),
+    [effectiveAccounts, netWorthFilter]
+  );
+
+  const netWorthLiquidTotal = useMemo(
+    () =>
+      netWorthAccounts
+        .filter((a) => a.type === 'bank' || a.type === 'cash')
+        .reduce((sum, a) => sum + Number(a.current_balance || 0), 0),
+    [netWorthAccounts]
+  );
+
+  const netWorthCreditAccounts = useMemo(
+    () => netWorthAccounts.filter((a) => a.type === 'credit_card'),
+    [netWorthAccounts]
+  );
+
+  const netWorthCreditLimit = useMemo(
+    () => netWorthCreditAccounts.reduce((sum, a) => sum + Number(a.credit_limit || 0), 0),
+    [netWorthCreditAccounts]
+  );
+
+  const netWorthCreditDebt = useMemo(
+    () =>
+      netWorthCreditAccounts.reduce(
+        (sum, a) => sum + Math.abs(Math.min(0, Number(a.current_balance || 0))),
+        0
+      ),
+    [netWorthCreditAccounts]
+  );
+
+  const netWorthAvailCredit = Math.max(0, netWorthCreditLimit - netWorthCreditDebt);
+
+  const netWorthCreditCycleDues = useMemo(() => {
+    if (isFutureMonth) {
+      return { totalDues: 0, billedDues: 0, unbilledDues: 0, nearestDueDays: null, hasBilledDues: false, isSplitActive: false, isOverdue: false };
+    }
+    let refDate: string | undefined;
+    if (isPastMonth) {
+      const [yStr, mStr] = selectedMonth.split('-');
+      const lastDay = new Date(parseInt(yStr, 10), parseInt(mStr, 10), 0).getDate();
+      refDate = `${selectedMonth}-${String(lastDay).padStart(2, '0')}`;
+    }
+    return calculateAggregateCreditCycleDues(netWorthCreditAccounts, transactions, refDate);
+  }, [netWorthCreditAccounts, transactions, isFutureMonth, isPastMonth, selectedMonth]);
+
+  const netWorthLent = netWorthExcludeLent ? 0 : totalLent;
+  const netWorthBorrowed = netWorthExcludeBorrowed ? 0 : totalBorrowed;
+  const netWorthPendingLentCount = netWorthExcludeLent ? 0 : pendingLentCount;
+  const netWorthPendingBorrowedCount = netWorthExcludeBorrowed ? 0 : pendingBorrowedCount;
+
   const fullNetWorth = useMemo(() => {
     if (isFutureMonth) return 0;
-    if (isPastMonth && activeSnapshot) return Number(activeSnapshot.net_worth || 0);
+    if (isPastMonth && activeSnapshot) return calculateSnapshotNetWorth(activeSnapshot, netWorthFilter);
     if (isPastMonth) {
-      return calculateHistoricalNetWorth(accounts, [], transactions, selectedMonth, loans, loanPayments);
+      return calculateHistoricalNetWorth(accounts, [], transactions, selectedMonth, loans, loanPayments, netWorthFilter);
     }
-    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
-  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments, activeSnapshot]);
+    return calculateNetWorth(accounts, [], transactions, loans, loanPayments, netWorthFilter);
+  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments, activeSnapshot, netWorthFilter]);
 
   const previousMonthStr = useMemo(() => {
     const [y, m] = selectedMonth.split('-').map(Number);
@@ -266,7 +348,8 @@ export const DashboardPage: React.FC = () => {
       transactions,
       previousMonthStr,
       loans,
-      loanPayments
+      loanPayments,
+      netWorthFilter
     );
     if (prevNetWorth === 0 && fullNetWorth === 0) return null;
     const diff = fullNetWorth - prevNetWorth;
@@ -276,19 +359,37 @@ export const DashboardPage: React.FC = () => {
       pct = Math.abs(rawPct) >= 10 ? Math.round(rawPct) : Number(rawPct.toFixed(1));
     }
     return { diff, pct, prevNetWorth };
-  }, [accounts, transactions, previousMonthStr, fullNetWorth, isFutureMonth, loans, loanPayments]);
+  }, [accounts, transactions, previousMonthStr, fullNetWorth, isFutureMonth, loans, loanPayments, netWorthFilter]);
+
+  const spendingBreakdown = useMemo(
+    () =>
+      computeMonthSpendingBreakdown({
+        transactions,
+        categories,
+        budgetSummaries,
+        month: selectedMonth,
+        filter: spendingFilter,
+        includeExcluded: showExcludedSpending,
+      }),
+    [transactions, categories, budgetSummaries, selectedMonth, spendingFilter, showExcludedSpending]
+  );
+
+  const {
+    categorySpendingMap,
+    excludedTotal,
+    excludedTxCount,
+    excludedCategoryNames,
+    includedExpenseTotal,
+  } = spendingBreakdown;
 
   // Month Cashflow & Budget
   const { monthIncome, monthExpense } = useMemo(() => {
     const monthTx = transactions.filter((t) => (t.date || '').startsWith(selectedMonth));
     const inc = monthTx
-      .filter((t) => t.type === 'income' && t.category !== 'Credit Card Payment')
+      .filter((t) => t.type === 'income' && !isInternalTransferTx(t))
       .reduce((s, t) => s + Number(t.amount || 0), 0);
-    const exp = monthTx
-      .filter((t) => t.type === 'expense' && t.category !== 'Credit Card Payment')
-      .reduce((s, t) => s + Number(t.amount || 0), 0);
-    return { monthIncome: inc, monthExpense: exp };
-  }, [transactions, selectedMonth]);
+    return { monthIncome: inc, monthExpense: includedExpenseTotal };
+  }, [transactions, selectedMonth, includedExpenseTotal]);
 
   const overallBudget = useMemo(
     () => budgetSummaries.find((b) => b.category === null && b.month === selectedMonth) || null,
@@ -296,7 +397,7 @@ export const DashboardPage: React.FC = () => {
   );
 
   const budgetLimit = overallBudget ? Number(overallBudget.monthly_limit) : 0;
-  const budgetSpent = monthExpense;
+  const budgetSpent = overallBudget ? Number(overallBudget.spent ?? monthExpense) : monthExpense;
   const budgetRemaining = budgetLimit > 0 ? Math.max(0, budgetLimit - budgetSpent) : 0;
   const budgetRatio = budgetLimit > 0 ? Math.min(budgetSpent / budgetLimit, 1) : 0;
   const budgetPct = budgetLimit > 0 ? Math.round((budgetSpent / budgetLimit) * 100) : 0;
@@ -323,18 +424,19 @@ export const DashboardPage: React.FC = () => {
         distinctCategoriesCount: aiGate.distinctCategoriesCount,
         isHistorical: isPastMonth,
         fullNetWorth,
-        liquidTotal,
-        totalLent,
-        pendingLentCount,
-        totalBorrowed,
-        pendingBorrowedCount,
-        totalCreditDebt,
-        creditCardBilledDue: creditCycleDues.billedDues,
-        creditCardUnbilledDue: creditCycleDues.unbilledDues,
-        totalCreditLimit,
-        totalAvailCredit,
+        liquidTotal: netWorthLiquidTotal,
+        totalLent: netWorthLent,
+        pendingLentCount: netWorthPendingLentCount,
+        totalBorrowed: netWorthBorrowed,
+        pendingBorrowedCount: netWorthPendingBorrowedCount,
+        totalCreditDebt: netWorthCreditDebt,
+        creditCardBilledDue: netWorthCreditCycleDues.billedDues,
+        creditCardUnbilledDue: netWorthCreditCycleDues.unbilledDues,
+        totalCreditLimit: netWorthCreditLimit,
+        totalAvailCredit: netWorthAvailCredit,
         budgetLimit,
         budgetSpent,
+        spendingFilter,
       });
 
       const res = await getSpendingOverviewWithGeminiWeb(compactSummary, geminiApiKey);
@@ -351,49 +453,6 @@ export const DashboardPage: React.FC = () => {
   };
 
   // Spending by Category calculations (matching mobile DashboardScreen)
-  const categorySpendingMap = useMemo(() => {
-    const map: Record<string, number> = {};
-    const canonicalByLower: Record<string, string> = {};
-
-    categories
-      .filter((c) => c !== 'Credit Card Payment')
-      .forEach((cat) => {
-        const clean = cat.trim();
-        map[clean] = 0;
-        canonicalByLower[clean.toLowerCase()] = clean;
-      });
-
-    const resolveKey = (rawCat: string) => {
-      const clean = rawCat.trim();
-      return canonicalByLower[clean.toLowerCase()] || clean;
-    };
-
-    const budgetedLowers = new Set<string>();
-    budgetSummaries.forEach((bs) => {
-      if (bs.category && bs.category !== 'Credit Card Payment' && bs.month === selectedMonth) {
-        const key = resolveKey(bs.category);
-        budgetedLowers.add(key.toLowerCase());
-        map[key] = Number(bs.spent || 0);
-      }
-    });
-
-    transactions.forEach((tx) => {
-      if (
-        tx.type === 'expense' &&
-        tx.category !== 'Credit Card Payment' &&
-        (tx.date || '').startsWith(selectedMonth)
-      ) {
-        const rawCat = tx.category?.trim() || 'Uncategorized';
-        const key = resolveKey(rawCat);
-        if (!budgetedLowers.has(key.toLowerCase())) {
-          map[key] = (map[key] || 0) + Number(tx.amount || 0);
-        }
-      }
-    });
-
-    return map;
-  }, [categories, budgetSummaries, transactions, selectedMonth]);
-
   const maxCategorySpend = useMemo(
     () => Math.max(1, ...Object.values(categorySpendingMap)),
     [categorySpendingMap]
@@ -405,7 +464,10 @@ export const DashboardPage: React.FC = () => {
     const addCat = (c?: string | null) => {
       if (!c) return;
       const clean = c.trim();
-      if (!clean || clean === 'Credit Card Payment' || clean === 'Overall Budget') return;
+      if (!clean || isReservedTransferCategory(clean) || clean === 'Overall Budget') return;
+      if (!showExcludedSpending && isCategoryExcludedFromSpending(clean, excludedSpendingCategories)) {
+        return;
+      }
       const lower = clean.toLowerCase();
       if (!seen.has(lower)) {
         seen.add(lower);
@@ -428,7 +490,7 @@ export const DashboardPage: React.FC = () => {
       else zero.push(cat);
     });
     return [...nonZero, ...zero];
-  }, [categories, categorySpendingMap, budgetSummaries]);
+  }, [categories, categorySpendingMap, budgetSummaries, showExcludedSpending, excludedSpendingCategories]);
 
   const { categoryChartData, totalCategoryExpenses, categoryColorMap } = useMemo(() => {
     let total = 0;
@@ -438,7 +500,7 @@ export const DashboardPage: React.FC = () => {
 
     displayCategories.forEach((cat) => {
       const amt = categorySpendingMap[cat] || 0;
-      if (amt > 0 && cat !== 'Credit Card Payment') {
+      if (amt > 0 && !isReservedTransferCategory(cat)) {
         total += amt;
         let color = getCategoryToken(cat).color;
         if (usedColors.has(color.toLowerCase())) {
@@ -539,8 +601,8 @@ export const DashboardPage: React.FC = () => {
           }}
         >
           <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                   Total Net Worth
                 </span>
@@ -556,14 +618,38 @@ export const DashboardPage: React.FC = () => {
                 ) : null}
               </div>
 
-              {totalCreditLimit > 0 && !isFutureMonth ? (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] font-semibold text-[var(--text-secondary)]">
-                  <CreditCard className="w-3 h-3 text-[var(--accent)]" />
-                  <span className="tabular-nums">
-                    Avail. Credit: {formatCurrency(totalAvailCredit)} of {formatCurrency(totalCreditLimit)}
-                  </span>
-                </div>
-              ) : null}
+              <div className="flex items-center gap-2 flex-wrap">
+                {netWorthCreditLimit > 0 && !isFutureMonth ? (
+                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--surface-elevated)] border border-[var(--border)] text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <CreditCard className="w-3 h-3 text-[var(--accent)]" />
+                    <span className="tabular-nums">
+                      Avail. Credit: {formatCurrency(netWorthAvailCredit)} of {formatCurrency(netWorthCreditLimit)}
+                    </span>
+                  </div>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setNetWorthCustomizeOpen(true)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-[11px] font-semibold transition cursor-pointer ${
+                    hasNetWorthFilter
+                      ? 'bg-[var(--accent-muted)] border-[var(--accent)] text-[var(--on-accent-muted)]'
+                      : 'bg-[var(--surface-elevated)] border-[var(--border)] text-[var(--text-secondary)] hover:border-[var(--accent)]'
+                  }`}
+                  title="Customize which sources and debts count toward Total Net Worth"
+                >
+                  {hasNetWorthFilter ? (
+                    <>
+                      <EyeOff className="w-3 h-3" />
+                      <span>{netWorthExcludedCount} hidden</span>
+                    </>
+                  ) : (
+                    <>
+                      <SlidersHorizontal className="w-3 h-3" />
+                      <span>Customize</span>
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
 
             {/* Hero Amount + Delta Arrow */}
@@ -639,64 +725,71 @@ export const DashboardPage: React.FC = () => {
                 Cash &amp; Bank
               </span>
               <p className="text-sm font-bold tabular-nums text-[var(--text-primary)] mt-0.5">
-                {formatCurrency(liquidTotal)}
+                {formatCurrency(netWorthLiquidTotal)}
               </p>
             </div>
 
             <Link
               to="/borrows"
-              className="rounded-xl bg-[var(--lent-muted)] border border-[var(--lent)]/25 px-3 py-2.5 hover:border-[var(--lent)]/60 transition"
+              className={`rounded-xl bg-[var(--lent-muted)] border border-[var(--lent)]/25 px-3 py-2.5 hover:border-[var(--lent)]/60 transition ${
+                netWorthExcludeLent ? 'opacity-55' : ''
+              }`}
             >
               <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center justify-between">
-                <span>Lent</span>
+                <span>Lent{netWorthExcludeLent ? ' · Excl' : ''}</span>
                 <ChevronRight className="w-3 h-3" />
               </span>
               <p
                 className="text-sm font-bold tabular-nums mt-0.5"
-                style={{ color: totalLent > 0 ? 'var(--income)' : 'var(--text-secondary)' }}
+                style={{ color: netWorthLent > 0 ? 'var(--income)' : 'var(--text-secondary)' }}
               >
-                {totalLent > 0 ? `+${formatCurrency(totalLent)}` : '₹0'}
+                {netWorthLent > 0 ? `+${formatCurrency(netWorthLent)}` : '₹0'}
               </p>
             </Link>
 
             <Link
               to="/borrows"
-              className="rounded-xl bg-[var(--borrowed-muted)] border border-[var(--borrowed)]/25 px-3 py-2.5 hover:border-[var(--borrowed)]/60 transition"
+              className={`rounded-xl bg-[var(--borrowed-muted)] border border-[var(--borrowed)]/25 px-3 py-2.5 hover:border-[var(--borrowed)]/60 transition ${
+                netWorthExcludeBorrowed ? 'opacity-55' : ''
+              }`}
             >
               <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center justify-between">
-                <span>Borrowed</span>
+                <span>Borrowed{netWorthExcludeBorrowed ? ' · Excl' : ''}</span>
                 <ChevronRight className="w-3 h-3" />
               </span>
               <p
                 className="text-sm font-bold tabular-nums mt-0.5"
-                style={{ color: totalBorrowed > 0 ? 'var(--lent)' : 'var(--text-secondary)' }}
+                style={{ color: netWorthBorrowed > 0 ? 'var(--lent)' : 'var(--text-secondary)' }}
               >
-                {totalBorrowed > 0 ? `−${formatCurrency(totalBorrowed)}` : '₹0'}
+                {netWorthBorrowed > 0 ? `−${formatCurrency(netWorthBorrowed)}` : '₹0'}
               </p>
             </Link>
 
             <button
               type="button"
               onClick={() => {
-                if (creditAccounts.length > 0) navigate(`/accounts/${creditAccounts[0].id}`);
+                if (netWorthCreditAccounts.length > 0) navigate(`/accounts/${netWorthCreditAccounts[0].id}`);
+                else if (creditAccounts.length > 0) navigate(`/accounts/${creditAccounts[0].id}`);
               }}
               className="rounded-xl bg-[var(--surface-elevated)]/75 border border-[var(--border-subtle)] px-3 py-2.5 text-left hover:border-[var(--accent)]/50 transition cursor-pointer"
             >
               <span className="text-[10px] font-bold uppercase tracking-wider text-[var(--text-muted)] flex items-center justify-between">
                 <span>Card Dues</span>
-                {creditAccounts.length > 0 ? <ChevronRight className="w-3 h-3" /> : null}
+                {(netWorthCreditAccounts.length > 0 || creditAccounts.length > 0) ? (
+                  <ChevronRight className="w-3 h-3" />
+                ) : null}
               </span>
               <p
                 className="text-sm font-bold tabular-nums mt-0.5"
                 style={{
                   color:
-                    creditCycleDues.totalDues > 0 ? 'var(--lent)' : 'var(--text-secondary)',
+                    netWorthCreditCycleDues.totalDues > 0 ? 'var(--lent)' : 'var(--text-secondary)',
                 }}
               >
-                {creditAccounts.length > 0
-                  ? creditCycleDues.isSplitActive
-                    ? `${formatCurrency(creditCycleDues.billedDues)} + ${formatCurrency(creditCycleDues.unbilledDues)}`
-                    : formatCurrency(creditCycleDues.totalDues)
+                {netWorthCreditAccounts.length > 0
+                  ? netWorthCreditCycleDues.isSplitActive
+                    ? `${formatCurrency(netWorthCreditCycleDues.billedDues)} + ${formatCurrency(netWorthCreditCycleDues.unbilledDues)}`
+                    : formatCurrency(netWorthCreditCycleDues.totalDues)
                   : '₹0'}
               </p>
             </button>
@@ -742,6 +835,7 @@ export const DashboardPage: React.FC = () => {
               </p>
               <span className="text-[11px] text-[var(--text-secondary)]">
                 {formatMonthLabel(selectedMonth, 'short')}
+                {excludedTotal > 0 ? ` · Excl. ${formatCurrency(excludedTotal)}` : ''}
               </span>
             </div>
           </div>
@@ -834,6 +928,11 @@ export const DashboardPage: React.FC = () => {
                     {budgetPct}%
                   </span>
                 </div>
+                {excludedTotal > 0 ? (
+                  <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                    Excludes {formatCurrency(excludedTotal)} hidden spend
+                  </p>
+                ) : null}
               </div>
             ) : (
               <p className="text-xs text-[var(--text-muted)] py-1">
@@ -952,6 +1051,16 @@ export const DashboardPage: React.FC = () => {
             </h3>
             {!isPastMonth && !isFutureMonth ? (
               <div className="flex items-center gap-2">
+                {accounts.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenAddTransaction(undefined, 'transfer')}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold btn-soft-accent cursor-pointer"
+                    title="Transfer money between sources"
+                  >
+                    <ArrowLeftRight className="w-3.5 h-3.5" /> Transfer
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -1300,14 +1409,21 @@ export const DashboardPage: React.FC = () => {
 
       {/* 5. Bottom Section: Spending by Category with Circle Donut Chart (Same as APK) */}
       <section className="card-surface rounded-2xl p-5 space-y-5">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-              Spending by Category
-            </h3>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              Breakdown for {formattedMonthLabel}
-            </p>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 flex-wrap">
+            <div>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                Spending by Category
+              </h3>
+              <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                Breakdown for {formattedMonthLabel}
+              </p>
+            </div>
+            {showExcludedSpending && excludedTotal > 0 ? (
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-[var(--accent-muted)] text-[var(--on-accent-muted)]">
+                Including all
+              </span>
+            ) : null}
           </div>
 
           <button
@@ -1395,6 +1511,12 @@ export const DashboardPage: React.FC = () => {
                       <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
                         {cat}
                       </span>
+                      {showExcludedSpending &&
+                      isCategoryExcludedFromSpending(cat, excludedSpendingCategories) ? (
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)] shrink-0">
+                          Hidden
+                        </span>
+                      ) : null}
                       {!isZero && spendPct > 0 ? (
                         <span className="text-[11px] font-bold text-[var(--text-muted)] tabular-nums">
                           {spendPct}%
@@ -1429,6 +1551,51 @@ export const DashboardPage: React.FC = () => {
             })}
           </div>
         </div>
+
+        {excludedTotal > 0 || excludedCategoryNames.length > 0 ? (
+          <div className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-[var(--surface-elevated)]/70 border border-[var(--border-subtle)] text-xs">
+            <div className="flex items-center gap-2 min-w-0 text-[var(--text-secondary)]">
+              {showExcludedSpending ? (
+                <Eye className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+              )}
+              <span className="truncate">
+                {showExcludedSpending ? (
+                  <>
+                    Showing all spending (includes{' '}
+                    <strong className="text-[var(--text-primary)] tabular-nums">
+                      {formatCurrency(excludedTotal)}
+                    </strong>{' '}
+                    excluded)
+                  </>
+                ) : (
+                  <>
+                    Excluded:{' '}
+                    <strong className="text-[var(--text-primary)] tabular-nums">
+                      {formatCurrency(excludedTotal)}
+                    </strong>
+                    {excludedCategoryNames.length > 0
+                      ? ` (${excludedCategoryNames.join(', ')})`
+                      : excludedTxCount > 0
+                      ? ` (${excludedTxCount} tx)`
+                      : ''}
+                  </>
+                )}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setShowExcludedSpending((prev) => !prev);
+                setHighlightedCategory(null);
+              }}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold btn-soft-accent shrink-0 cursor-pointer"
+            >
+              {showExcludedSpending ? 'Hide' : 'Show'}
+            </button>
+          </div>
+        ) : null}
       </section>
 
       {/* Floating Circular "+" Button on Dashboard Page (matching APK) */}
@@ -1474,6 +1641,150 @@ export const DashboardPage: React.FC = () => {
         initialTab={categoriesModalTab}
         onClose={() => setCategoriesModalOpen(false)}
       />
+
+      {/* Customize Net Worth Modal */}
+      {netWorthCustomizeOpen ? (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-[var(--surface)] border border-[var(--border)] rounded-2xl w-full max-w-md max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-subtle)]">
+              <div>
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  Customize Total Net Worth
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+                  Choose which sources and debts count toward your Net Worth.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNetWorthCustomizeOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-[var(--surface-elevated)] cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-5 overflow-y-auto">
+              <div className="rounded-xl bg-[var(--surface-elevated)]/70 border border-[var(--border-subtle)] px-3.5 py-2.5 flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                  Filtered Net Worth
+                </span>
+                <span className="text-base font-extrabold tabular-nums text-[var(--text-primary)]">
+                  {fullNetWorth < 0
+                    ? `−₹${Math.abs(fullNetWorth).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                    : `₹${fullNetWorth.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Money Sources
+                </p>
+                {effectiveAccounts.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)]">No accounts added yet.</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {effectiveAccounts.map((acc) => {
+                      const { title, subtitle } = getAccountDisplay(acc);
+                      const included = !netWorthExcludedAccountIds.includes(acc.id);
+                      return (
+                        <label
+                          key={acc.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] hover:border-[var(--accent)]/40 cursor-pointer transition"
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <BankLogo account={acc} name={title} size={30} />
+                            <div className="min-w-0">
+                              <p className="text-xs font-semibold text-[var(--text-primary)] truncate">
+                                {title}
+                              </p>
+                              <p className="text-[11px] text-[var(--text-muted)] truncate">
+                                {subtitle} · {formatCurrency(Number(acc.current_balance || 0))}
+                              </p>
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={included}
+                            onChange={(e) => {
+                              const nextIds = e.target.checked
+                                ? netWorthExcludedAccountIds.filter((id) => id !== acc.id)
+                                : Array.from(new Set([...netWorthExcludedAccountIds, acc.id]));
+                              setNetWorthFilter({ excludedAccountIds: nextIds });
+                            }}
+                            className="w-4 h-4 accent-[var(--accent)] cursor-pointer shrink-0"
+                          />
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Debts &amp; Borrows
+                </p>
+                <div className="space-y-1.5">
+                  <label className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] hover:border-[var(--accent)]/40 cursor-pointer transition">
+                    <div>
+                      <p className="text-xs font-semibold text-[var(--text-primary)]">
+                        Lent (To Receive)
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        +{formatCurrency(totalLent)} across {pendingLentCount}{' '}
+                        {pendingLentCount === 1 ? 'person' : 'people'}
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!netWorthExcludeLent}
+                      onChange={(e) => setNetWorthFilter({ excludeLent: !e.target.checked })}
+                      className="w-4 h-4 accent-[var(--accent)] cursor-pointer shrink-0"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-[var(--bg)] border border-[var(--border-subtle)] hover:border-[var(--accent)]/40 cursor-pointer transition">
+                    <div>
+                      <p className="text-xs font-semibold text-[var(--text-primary)]">
+                        Borrowed (To Pay)
+                      </p>
+                      <p className="text-[11px] text-[var(--text-muted)] tabular-nums">
+                        −{formatCurrency(totalBorrowed)} across {pendingBorrowedCount}{' '}
+                        {pendingBorrowedCount === 1 ? 'person' : 'people'}
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={!netWorthExcludeBorrowed}
+                      onChange={(e) => setNetWorthFilter({ excludeBorrowed: !e.target.checked })}
+                      className="w-4 h-4 accent-[var(--accent)] cursor-pointer shrink-0"
+                    />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 px-5 py-3.5 border-t border-[var(--border-subtle)] bg-[var(--surface-elevated)]/40">
+              <button
+                type="button"
+                disabled={!hasNetWorthFilter}
+                onClick={() => resetNetWorthFilters()}
+                className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40 cursor-pointer"
+              >
+                Reset to All
+              </button>
+              <button
+                type="button"
+                onClick={() => setNetWorthCustomizeOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-semibold btn-primary cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* Quick Overall Budget Modal */}
       {budgetEditOpen ? (

@@ -19,7 +19,7 @@ interface RequestPayload {
   prompt?: string;
 }
 
-function cleanAndCapOverviewText(rawText: string, maxWords: number = 120): string {
+function cleanAndCapOverviewText(rawText: string, maxWords: number = 50): string {
   const trimmed = rawText.trim().replace(/\$/g, '₹').replace(/\bUSD\b/g, 'INR');
   const words = trimmed.split(/\s+/).filter(Boolean);
   if (words.length <= maxWords) {
@@ -199,10 +199,9 @@ STRICT RULES:
 - If this period is marked as a historical/closed period, use past tense and frame as a finalized retrospective summary.
 - If no budget is present in the data, do NOT comment on budget adherence, budget tracking, or "staying within budget".
 - Do NOT output section headers, labels, bullets, numbered lists, or prefixes (do NOT write 'STATUS:', 'AUDIT:', 'SNAPSHOT:', or 'SUMMARY:').
-- Write a clean, natural, cohesive 2-4 sentence financial audit (strictly under 110 words total) in plain language:
-  1. Financial Standing & Solvency: Synthesize cashflow (income vs spend) and balance sheet health (Net worth ₹X, liquid cash vs outstanding debts/credit card dues).
-  2. Spending & Liability Reality Check: Highlight the heaviest spending category or significant debt/borrowing exposure that requires attention.
-  3. Candid Bottom-Line Takeaway: Deliver a pragmatic, realistic observation on their current financial cushion and runway.
+- Write a crisp, direct 1-2 sentence financial summary (strictly 30-45 words total — never exceed 50 words) in plain language:
+  1. Cashflow & Balance Sheet: Briefly state income vs spend, net worth ₹X, and any notable debt/credit card pressure.
+  2. Top Spend & Takeaway: Mention the heaviest spending category and a brief, realistic bottom-line takeaway.
 
 Aggregated Monthly Financial Data (JSON):
 ${JSON.stringify(summary, null, 2)}
@@ -247,6 +246,8 @@ ${JSON.stringify(summary, null, 2)}
       "gemini-3.1-flash-lite",
       "gemini-flash-lite-latest",
       "gemini-flash-latest",
+      "gemini-2.5-flash-lite",
+      "gemini-2.5-flash",
     ];
 
     let geminiResponse: Response | null = null;
@@ -317,7 +318,7 @@ ${JSON.stringify(summary, null, 2)}
       }
       if (
         geminiResponse &&
-        (geminiResponse.status === 401 || geminiResponse.status === 403 || geminiResponse.status === 429)
+        (geminiResponse.status === 401 || geminiResponse.status === 403)
       ) {
         break;
       }
@@ -422,7 +423,7 @@ ${JSON.stringify(summary, null, 2)}
         );
       }
     } else if (action === "spending_overview") {
-      parsedResult = cleanAndCapOverviewText(candidate, 120);
+      parsedResult = cleanAndCapOverviewText(candidate, 50);
     }
 
     return new Response(

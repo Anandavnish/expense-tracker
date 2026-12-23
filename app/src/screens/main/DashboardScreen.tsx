@@ -13,6 +13,7 @@ import {
   Alert,
   Image,
   Keyboard,
+  Switch,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -40,7 +41,7 @@ import { toPaise, fromPaise } from '../../utils/loans';
 import { useSettingsStore } from '../../store/settingsStore';
 import { useKeyboard } from '../../hooks/useKeyboard';
 import { MonthUnlockModal } from '../../components/MonthUnlockModal';
-import { getSpendingOverviewWithGemini } from '../../services/geminiService';
+import { getSpendingOverviewWithGemini, cleanAndCapOverviewText } from '../../services/geminiService';
 import {
   SPACING,
   TYPOGRAPHY,
@@ -56,7 +57,18 @@ import {
   POPULAR_CATEGORY_TEMPLATES,
   POPULAR_INCOME_TEMPLATES,
 } from '../../utils/categoryIcons';
-import { isCreditCardPaymentTx } from '../../utils/financeMath';
+import {
+  isInternalTransferTx,
+  isReservedTransferCategory,
+  isCategoryExcludedFromSpending,
+  isTxExcludedFromSpending,
+  computeMonthSpendingBreakdown,
+  filterAccountsForNetWorth,
+  isNetWorthFilterActive,
+  calculateSnapshotNetWorth,
+  type SpendingExclusionFilter,
+  type NetWorthFilterOptions,
+} from '../../utils/financeMath';
 import { TactileButton } from '../../components/TactileButton';
 import { InlineError } from '../../components/InlineError';
 import { YouTubeStyleDraggableList } from '../../components/YouTubeStyleDraggableList';
@@ -138,7 +150,8 @@ export const getCategoryIconProps = (
  * Renders AI Overview cleanly as natural flowing sentences/paragraphs without artificial subheadings
  */
 const renderFormattedOverview = (text: string, styles: any, colors: any, _accent: any) => {
-  const lines = text
+  const conciseText = cleanAndCapOverviewText(text, 55);
+  const lines = conciseText
     .split('\n')
     .map((l) => l.trim())
     .filter(Boolean)
@@ -165,6 +178,33 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const { accent, colors, hasGeminiApiKey, showAiOverviewOnDashboard } = useSettingsStore();
   const styles = useMemo(() => getStyles(colors), [colors]);
 
+  const mainScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const spendingByCategoryYRef = useRef<number | null>(null);
+  const lastHandledScrollTokenRef = useRef<number | null>(null);
+  const pendingScrollDeadlineRef = useRef<number>(0);
+  const scrollTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  const clearPendingScrollTimers = useCallback(() => {
+    scrollTimersRef.current.forEach(clearTimeout);
+    scrollTimersRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => clearPendingScrollTimers();
+  }, [clearPendingScrollTimers]);
+
+  const scrollToSpendingByCategory = useCallback((animated: boolean = true) => {
+    const targetY = spendingByCategoryYRef.current;
+    if (targetY !== null && targetY >= 0) {
+      mainScrollRef.current?.scrollTo({
+        y: Math.max(0, targetY - 10),
+        animated,
+      });
+    } else {
+      mainScrollRef.current?.scrollToEnd({ animated });
+    }
+  }, []);
+
   const sourceModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const categoryModalScrollRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const { keyboardHeight, isKeyboardVisible } = useKeyboard();
@@ -179,6 +219,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     selectedMonth,
     categories,
     incomeCategories,
+    excludedSpendingCategories,
+    excludedSpendingTxIds,
+    netWorthExcludedAccountIds,
+    netWorthExcludeLent,
+    netWorthExcludeBorrowed,
+    toggleCategorySpendingVisibility,
+    setAccountIncludedInNetWorth,
+    setNetWorthFilter,
+    resetNetWorthFilters,
     setSelectedMonth,
     fetchInitialData,
     createAccountOptimistic,
@@ -294,9 +343,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const [editBillingCycleDay, setEditBillingCycleDay] = useState('');
   const [editPaymentDueDay, setEditPaymentDueDay] = useState('');
   const [editCurrentStatementBilledDue, setEditCurrentStatementBilledDue] = useState('');
+  const [editIncludeInNetWorth, setEditIncludeInNetWorth] = useState(true);
   const [isAddingNewSource, setIsAddingNewSource] = useState(false);
   const [isSavingSource, setIsSavingSource] = useState(false);
   const [showNetWorthDeltaCallout, setShowNetWorthDeltaCallout] = useState(false);
+  const [netWorthCustomizeVisible, setNetWorthCustomizeVisible] = useState(false);
+  const [showExcludedSpending, setShowExcludedSpending] = useState(false);
   const [deleteTargetAccount, setDeleteTargetAccount] = useState<Account | null>(null);
   const [isDeletingSource, setIsDeletingSource] = useState(false);
 
@@ -389,6 +441,48 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     setManageCategoryTab(route.params.openManageCategories === 'income' ? 'income' : 'expense');
     setCategoriesManageVisible(true);
   }
+
+  // Deep-link scroll handler (e.g. Monthly Spend widget -> Dashboard "Spending by Category")
+  useEffect(() => {
+    if (route?.params?.scrollToSection !== 'spending_by_category') return;
+
+    const token = Number(route?.params?.scrollToken || 1);
+    if (lastHandledScrollTokenRef.current === token) return;
+    lastHandledScrollTokenRef.current = token;
+
+    const curMonth = getCurrentMonthString();
+    if (useFinanceStore.getState().selectedMonth !== curMonth) {
+      setSelectedMonth(curMonth, user?.id);
+    }
+
+    clearPendingScrollTimers();
+    pendingScrollDeadlineRef.current = Date.now() + 2000;
+
+    scrollTimersRef.current = [
+      setTimeout(() => {
+        if (Date.now() < pendingScrollDeadlineRef.current) {
+          scrollToSpendingByCategory(true);
+        }
+      }, 140),
+      setTimeout(() => {
+        if (Date.now() < pendingScrollDeadlineRef.current) {
+          scrollToSpendingByCategory(true);
+        }
+        navigation.setParams({
+          scrollToSection: undefined,
+          scrollToken: undefined,
+        });
+      }, 520),
+    ];
+  }, [
+    route?.params?.scrollToSection,
+    route?.params?.scrollToken,
+    setSelectedMonth,
+    user?.id,
+    navigation,
+    clearPendingScrollTimers,
+    scrollToSpendingByCategory,
+  ]);
 
   // Reorder Drag State (locks scroll while dragging)
   const [isSourcesDragging, setIsSourcesDragging] = useState(false);
@@ -517,13 +611,51 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     return accounts;
   }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, activeSnapshot]);
 
-  // 1. Liquid Assets: SUM(all bank accounts + cash)
+  const spendingFilter = useMemo<SpendingExclusionFilter>(
+    () => ({
+      excludedCategories: excludedSpendingCategories,
+      excludedTxIds: excludedSpendingTxIds,
+    }),
+    [excludedSpendingCategories, excludedSpendingTxIds]
+  );
+
+  const netWorthFilter = useMemo<NetWorthFilterOptions>(
+    () => ({
+      excludedAccountIds: netWorthExcludedAccountIds,
+      excludeLent: netWorthExcludeLent,
+      excludeBorrowed: netWorthExcludeBorrowed,
+    }),
+    [netWorthExcludedAccountIds, netWorthExcludeLent, netWorthExcludeBorrowed]
+  );
+
+  const hasNetWorthFilter = useMemo(
+    () => isNetWorthFilterActive(netWorthFilter),
+    [netWorthFilter]
+  );
+
+  const netWorthExcludedCount = useMemo(() => {
+    const accCount = accounts.filter((a) => netWorthExcludedAccountIds.includes(a.id)).length;
+    return accCount + (netWorthExcludeLent ? 1 : 0) + (netWorthExcludeBorrowed ? 1 : 0);
+  }, [accounts, netWorthExcludedAccountIds, netWorthExcludeLent, netWorthExcludeBorrowed]);
+
+  // 1. Liquid Assets: SUM(all bank accounts + cash) for Money Sources card, plus Net Worth subset
   const liquidAccounts = effectiveAccounts.filter(
     (a) => a.type === 'bank' || a.type === 'cash'
   );
   const liquidTotal = liquidAccounts.reduce(
     (sum, a) => sum + getEffectiveAccountBalance(a),
     0
+  );
+  const netWorthAccounts = useMemo(
+    () => filterAccountsForNetWorth(effectiveAccounts, netWorthFilter),
+    [effectiveAccounts, netWorthFilter]
+  );
+  const netWorthLiquidTotal = useMemo(
+    () =>
+      netWorthAccounts
+        .filter((a) => a.type === 'bank' || a.type === 'cash')
+        .reduce((sum, a) => sum + getEffectiveAccountBalance(a), 0),
+    [netWorthAccounts]
   );
 
   // 2. Lent & Borrowed (Frozen snapshot if locked past month, else getHistoricalBorrows)
@@ -565,10 +697,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
   const totalLent = fromPaise(totalLentPaise);
   const totalBorrowed = fromPaise(totalBorrowedPaise);
+  const netWorthLent = netWorthExcludeLent ? 0 : totalLent;
+  const netWorthBorrowed = netWorthExcludeBorrowed ? 0 : totalBorrowed;
   const pendingLentCount = lentPeople.size;
   const pendingBorrowedCount = borrowedPeople.size;
 
-  // 3. Credit Card Accounts calculations
+  // 3. Credit Card Accounts calculations (full for Money Sources, filtered for Net Worth)
   const creditAccounts = useMemo(() => {
     return effectiveAccounts.filter((a) => a.type === 'credit_card');
   }, [effectiveAccounts]);
@@ -581,11 +715,23 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
     0
   );
-  // Available limit remaining after spend (fixed limit - debt)
-  const totalAvailCredit = Math.max(0, totalCreditLimit - totalCreditDebt);
 
-  // Credit card cycle dues split (Billed Dues + Unbilled Dues)
-  const creditCycleDues = useMemo(() => {
+  const netWorthCreditAccounts = useMemo(
+    () => netWorthAccounts.filter((a) => a.type === 'credit_card'),
+    [netWorthAccounts]
+  );
+  const netWorthCreditLimit = netWorthCreditAccounts.reduce(
+    (sum, a) => sum + Number(a.credit_limit || 0),
+    0
+  );
+  const netWorthCreditDebt = netWorthCreditAccounts.reduce(
+    (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
+    0
+  );
+  const netWorthAvailCredit = Math.max(0, netWorthCreditLimit - netWorthCreditDebt);
+
+  // Credit card cycle dues split (Billed Dues + Unbilled Dues) for included Net Worth cards
+  const netWorthCreditCycleDues = useMemo(() => {
     if (isFutureMonth) {
       return { totalDues: 0, billedDues: 0, unbilledDues: 0, nearestDueDays: null, hasBilledDues: false, isSplitActive: false, isOverdue: false };
     }
@@ -595,22 +741,30 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       const lastDay = new Date(parseInt(yStr, 10), parseInt(mStr, 10), 0).getDate();
       refDate = `${selectedMonth}-${String(lastDay).padStart(2, '0')}`;
     }
-    return calculateAggregateCreditCycleDues(creditAccounts, transactions, refDate);
-  }, [creditAccounts, transactions, isFutureMonth, isPastMonth, selectedMonth]);
+    return calculateAggregateCreditCycleDues(netWorthCreditAccounts, transactions, refDate);
+  }, [netWorthCreditAccounts, transactions, isFutureMonth, isPastMonth, selectedMonth]);
 
-  // Net Worth: Liquid (Bank + Cash) + Lent - Borrowed - Credit Card Dues
+  // Net Worth: Liquid (Bank + Cash) + Lent - Borrowed - Credit Card Dues (honoring user Net Worth selection)
   const fullNetWorth = useMemo(() => {
     if (isFutureMonth) {
       return 0;
     }
     if (isPastMonth && activeSnapshot) {
-      return Number(activeSnapshot.net_worth || 0);
+      return calculateSnapshotNetWorth(activeSnapshot, netWorthFilter);
     }
     if (isPastMonth) {
-      return calculateHistoricalNetWorth(accounts, [], transactions, selectedMonth, loans, loanPayments);
+      return calculateHistoricalNetWorth(
+        accounts,
+        [],
+        transactions,
+        selectedMonth,
+        loans,
+        loanPayments,
+        netWorthFilter
+      );
     }
-    return calculateNetWorth(accounts, [], transactions, loans, loanPayments);
-  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments, activeSnapshot]);
+    return calculateNetWorth(accounts, [], transactions, loans, loanPayments, netWorthFilter);
+  }, [accounts, transactions, selectedMonth, isPastMonth, isFutureMonth, loans, loanPayments, activeSnapshot, netWorthFilter]);
 
   const formattedNetWorth = fullNetWorth < 0
     ? `−₹${Math.abs(fullNetWorth).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
@@ -642,7 +796,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   // Net Worth delta comparing current/selected month closing against previous month's closing net worth
   const netWorthDelta = useMemo(() => {
     if (isFutureMonth || !previousMonthStr) return null;
-    const prevNetWorth = calculateHistoricalNetWorth(accounts, [], transactions, previousMonthStr, loans, loanPayments);
+    const prevNetWorth = calculateHistoricalNetWorth(
+      accounts,
+      [],
+      transactions,
+      previousMonthStr,
+      loans,
+      loanPayments,
+      netWorthFilter
+    );
     if (prevNetWorth === 0 && fullNetWorth === 0) return null;
     const diff = fullNetWorth - prevNetWorth;
     let pct: number | null = null;
@@ -655,14 +817,26 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       pct,
       prevNetWorth,
     };
-  }, [accounts, transactions, previousMonthStr, fullNetWorth, isFutureMonth, loans, loanPayments]);
+  }, [accounts, transactions, previousMonthStr, fullNetWorth, isFutureMonth, loans, loanPayments, netWorthFilter]);
 
-  // Live monthly expenses excluding Credit Card Payment debt settlements
-  const totalActualOperatingExpenses = useMemo(() => {
-    return transactions
-      .filter((t) => t.type === 'expense' && t.category !== 'Credit Card Payment' && t.date.startsWith(selectedMonth))
-      .reduce((sum, t) => sum + Number(t.amount || 0), 0);
-  }, [transactions, selectedMonth]);
+  const spendingBreakdown = useMemo(
+    () =>
+      computeMonthSpendingBreakdown({
+        transactions,
+        categories,
+        budgetSummaries,
+        month: selectedMonth,
+        filter: spendingFilter,
+        includeExcluded: showExcludedSpending,
+      }),
+    [transactions, categories, budgetSummaries, selectedMonth, spendingFilter, showExcludedSpending]
+  );
+
+  // Live monthly expenses excluding internal transfers, excluded categories & excluded transactions
+  const totalActualOperatingExpenses = spendingBreakdown.includedExpenseTotal;
+  const excludedSpendingTotal = spendingBreakdown.excludedTotal;
+  const excludedSpendingCategoryNames = spendingBreakdown.excludedCategoryNames;
+  const excludedSpendingTxCount = spendingBreakdown.excludedTxCount;
 
   // This Month's Budget
   const overallBudget =
@@ -678,48 +852,8 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
   const budgetColor =
     budgetPct >= 1 ? colors.warning : budgetPct > 0.8 ? colors.warning : accent.hex;
 
-  // Category spending for selected month (excluding Credit Card Payment)
-  // Matches category names case-insensitively against the user's configured list
-  const categorySpendingMap = useMemo(() => {
-    const map: Record<string, number> = {};
-    const canonicalByLower: Record<string, string> = {};
-
-    categories
-      .filter((cat) => cat !== 'Credit Card Payment')
-      .forEach((cat) => {
-        const clean = cat.trim();
-        map[clean] = 0;
-        canonicalByLower[clean.toLowerCase()] = clean;
-      });
-
-    const resolveKey = (rawCat: string) => {
-      const clean = rawCat.trim();
-      return canonicalByLower[clean.toLowerCase()] || clean;
-    };
-
-    const budgetedLowers = new Set<string>();
-
-    // Check budgetSummaries first
-    budgetSummaries.forEach((bs) => {
-      if (bs.category && bs.category !== 'Credit Card Payment') {
-        const key = resolveKey(bs.category);
-        budgetedLowers.add(key.toLowerCase());
-        map[key] = Number(bs.spent || 0);
-      }
-    });
-
-    // Also scan transactions for that month to capture all categories
-    transactions.forEach((tx) => {
-      if (tx.type === 'expense' && tx.category && tx.category !== 'Credit Card Payment' && tx.date.startsWith(selectedMonth)) {
-        const key = resolveKey(tx.category);
-        if (!budgetedLowers.has(key.toLowerCase())) {
-          map[key] = (map[key] || 0) + Number(tx.amount);
-        }
-      }
-    });
-
-    return map;
-  }, [categories, budgetSummaries, transactions, selectedMonth]);
+  // Category spending for selected month (respecting excluded categories & per-tx exclusions)
+  const categorySpendingMap = spendingBreakdown.categorySpendingMap;
 
   // Max spend for category progress relative calculation
   const maxCategorySpend = useMemo(() => {
@@ -727,25 +861,28 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     return Math.max(1, ...vals);
   }, [categorySpendingMap]);
 
-  // Dynamic display categories: follows user/master order for active (>0) categories,
-  // appends historical categories with spend/budgets, and auto-sequences ₹0 categories to the bottom
+  // Dynamic display categories: hides excluded categories unless "Show Excluded" is toggled on,
+  // preserves user/master order for active (>0) categories, and sequences ₹0 categories to bottom
   const displayCategories = useMemo(() => {
     const set = new Set<string>();
     const list: string[] = [];
     const addCat = (c?: string | null) => {
       if (!c) return;
       const clean = c.trim();
-      if (!clean || clean === 'Credit Card Payment' || clean === 'Overall Budget') return;
+      if (!clean || isReservedTransferCategory(clean) || clean === 'Overall Budget') return;
+      if (
+        !showExcludedSpending &&
+        isCategoryExcludedFromSpending(clean, excludedSpendingCategories)
+      ) {
+        return;
+      }
       const lower = clean.toLowerCase();
       if (!set.has(lower)) {
         set.add(lower);
         list.push(clean);
       }
     };
-    // 1. Maintain user's configured category list and order
     categories.forEach(addCat);
-    // 2. In past locked months (or if historical spending exists), display those categories
-    // in the card so the user sees where money went, without altering the active category list
     Object.entries(categorySpendingMap).forEach(([cat, amt]) => {
       if (amt > 0) addCat(cat);
     });
@@ -753,7 +890,6 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       if (bs.category) addCat(bs.category);
     });
 
-    // 3. Auto-sequence: move ₹0 categories to the bottom while preserving relative order
     const nonZero: string[] = [];
     const zero: string[] = [];
     list.forEach((cat) => {
@@ -764,7 +900,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       }
     });
     return [...nonZero, ...zero];
-  }, [categories, categorySpendingMap, budgetSummaries]);
+  }, [categories, categorySpendingMap, budgetSummaries, showExcludedSpending, excludedSpendingCategories]);
 
   // Data formatted specifically for the CategoryDonutChart (only categories with spend > 0)
   // Iterates displayCategories to strictly preserve the user-configured category ordering
@@ -775,7 +911,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
     displayCategories.forEach((cat) => {
       const amt = categorySpendingMap[cat] || 0;
-      if (amt > 0 && cat !== 'Credit Card Payment') {
+      if (amt > 0 && !isReservedTransferCategory(cat)) {
         total += amt;
         let color = getCategoryToken(cat).color;
 
@@ -810,13 +946,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
     return map;
   }, [categoryChartData]);
 
-  // Monthly income per category for Manage Categories ("Received this month", excludes CC repayments)
+  // Monthly income per category for Manage Categories ("Received this month", excludes internal transfers)
   const incomeCategoryMap = useMemo(() => {
     const map: Record<string, number> = {};
     const canonicalByLower: Record<string, string> = {};
 
     incomeCategories
-      .filter((cat) => cat.trim().toLowerCase() !== 'credit card payment')
+      .filter((cat) => !isReservedTransferCategory(cat))
       .forEach((cat) => {
         const clean = cat.trim();
         map[clean] = 0;
@@ -824,7 +960,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       });
 
     transactions.forEach((tx) => {
-      if (tx.type !== 'income' || isCreditCardPaymentTx(tx) || !tx.date.startsWith(selectedMonth)) {
+      if (tx.type !== 'income' || isInternalTransferTx(tx) || !tx.date.startsWith(selectedMonth)) {
         return;
       }
       const amt = Number(tx.amount || 0);
@@ -888,11 +1024,12 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       const categoryMap: Record<string, number> = {};
 
       monthTransactions.forEach((t) => {
-        if (t.category === 'Credit Card Payment') return;
+        if (isInternalTransferTx(t)) return;
         const amt = Number(t.amount) || 0;
         if (t.type === 'income') {
           totalIncome += amt;
         } else if (t.type === 'expense') {
+          if (isTxExcludedFromSpending(t, spendingFilter)) return;
           totalExpense += amt;
           categoryMap[t.category] = (categoryMap[t.category] || 0) + amt;
         }
@@ -923,13 +1060,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         }
       }
 
-      // Check credit limit & debt across all credit cards
-      const totalCreditLimit = creditAccounts.reduce((sum, c) => sum + Number(c.credit_limit || 0), 0);
-
-      // Financial status & balance sheet calculations for real-touch financial health evaluation
-      const totalDebtObligations = totalBorrowed + totalCreditDebt;
-      const debtToLiquidityRatioPercent = liquidTotal > 0
-        ? Math.round((totalDebtObligations / liquidTotal) * 100)
+      // Check credit limit & debt across included Net Worth credit cards
+      const totalDebtObligations = netWorthBorrowed + netWorthCreditDebt;
+      const debtToLiquidityRatioPercent = netWorthLiquidTotal > 0
+        ? Math.round((totalDebtObligations / netWorthLiquidTotal) * 100)
         : totalDebtObligations > 0 ? 999 : 0;
 
       // Construct compact summary with comprehensive financial health & balance sheet data
@@ -950,22 +1084,22 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         topSpendingCategories: topCategories,
         // Balance Sheet & Solvency Health
         netWorth: fullNetWorth,
-        liquidCashAndBank: liquidTotal,
-        receivablesLent: totalLent,
-        pendingLentCount,
-        liabilitiesBorrowed: totalBorrowed,
-        pendingBorrowedCount,
-        creditCardTotalDebt: totalCreditDebt,
-        creditCardBilledDue: creditCycleDues.billedDues,
-        creditCardUnbilledDue: creditCycleDues.unbilledDues,
+        liquidCashAndBank: netWorthLiquidTotal,
+        receivablesLent: netWorthLent,
+        pendingLentCount: netWorthExcludeLent ? 0 : pendingLentCount,
+        liabilitiesBorrowed: netWorthBorrowed,
+        pendingBorrowedCount: netWorthExcludeBorrowed ? 0 : pendingBorrowedCount,
+        creditCardTotalDebt: netWorthCreditDebt,
+        creditCardBilledDue: netWorthCreditCycleDues.billedDues,
+        creditCardUnbilledDue: netWorthCreditCycleDues.unbilledDues,
         totalOutstandingDebts: totalDebtObligations,
         debtToLiquidityRatioPercent,
         ...(daysRemainingInMonth !== null ? { daysRemainingInMonth } : {}),
-        ...(totalCreditLimit > 0
+        ...(netWorthCreditLimit > 0
           ? {
-              creditCardUtilizationPercent: Math.round((totalCreditDebt / totalCreditLimit) * 100),
-              creditLimit: totalCreditLimit,
-              availableCredit: totalAvailCredit,
+              creditCardUtilizationPercent: Math.round((netWorthCreditDebt / netWorthCreditLimit) * 100),
+              creditLimit: netWorthCreditLimit,
+              availableCredit: netWorthAvailCredit,
             }
           : {}),
       };
@@ -1120,6 +1254,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
           ? String(account.current_statement_billed_due)
           : ''
       );
+      setEditIncludeInNetWorth(!netWorthExcludedAccountIds.includes(account.id));
       setIsAddingNewSource(false);
     } else {
       setEditingAccount(null);
@@ -1134,6 +1269,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
       setEditBillingCycleDay('');
       setEditPaymentDueDay('');
       setEditCurrentStatementBilledDue('');
+      setEditIncludeInNetWorth(true);
       setIsAddingNewSource(true);
     }
     setTimeout(() => {
@@ -1303,6 +1439,9 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         if (!res.success && res.error) {
           Alert.alert('Save Failed', res.error);
         } else {
+          if (res.account && !editIncludeInNetWorth) {
+            setAccountIncludedInNetWorth(res.account.id, false);
+          }
           setEditingAccount(null);
           setIsAddingNewSource(false);
         }
@@ -1332,6 +1471,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         if (!res.success && res.error) {
           Alert.alert('Update Failed', res.error);
         } else {
+          setAccountIncludedInNetWorth(editingAccount.id, editIncludeInNetWorth);
           setEditingAccount(null);
           setIsAddingNewSource(false);
         }
@@ -1459,6 +1599,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
           pointerEvents="none"
         />
         <ScrollView
+          ref={mainScrollRef}
+          onScrollBeginDrag={() => {
+            pendingScrollDeadlineRef.current = 0;
+          }}
           contentContainerStyle={[styles.scrollContent, { paddingBottom: 110 }]}
           showsVerticalScrollIndicator={false}
           scrollEventThrottle={16}
@@ -1477,18 +1621,49 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         <View style={styles.netWorthCard}>
           <View style={styles.netWorthHeader}>
             <View style={{ flex: 1 }}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <Text style={styles.netWorthEyebrow}>Total Net Worth</Text>
-                {isPastMonth && (
-                  <View style={styles.historicalSnapshotPill}>
-                    <Text style={styles.historicalSnapshotText}>CLOSING SNAPSHOT</Text>
-                  </View>
-                )}
-                {isFutureMonth && (
-                  <View style={[styles.historicalSnapshotPill, { backgroundColor: colors.border }]}>
-                    <Text style={[styles.historicalSnapshotText, { color: colors.textMuted }]}>UPCOMING</Text>
-                  </View>
-                )}
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 1 }}>
+                  <Text style={styles.netWorthEyebrow}>Total Net Worth</Text>
+                  {isPastMonth && (
+                    <View style={styles.historicalSnapshotPill}>
+                      <Text style={styles.historicalSnapshotText}>CLOSING SNAPSHOT</Text>
+                    </View>
+                  )}
+                  {isFutureMonth && (
+                    <View style={[styles.historicalSnapshotPill, { backgroundColor: colors.border }]}>
+                      <Text style={[styles.historicalSnapshotText, { color: colors.textMuted }]}>UPCOMING</Text>
+                    </View>
+                  )}
+                </View>
+                <TouchableOpacity
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                    setNetWorthCustomizeVisible(true);
+                  }}
+                  style={[
+                    styles.netWorthCustomizeBtn,
+                    {
+                      backgroundColor: hasNetWorthFilter ? accent.hex + '16' : colors.surfaceLight,
+                      borderColor: hasNetWorthFilter ? accent.hex + '55' : colors.border,
+                      paddingHorizontal: hasNetWorthFilter ? 8 : 0,
+                      width: hasNetWorthFilter ? undefined : 26,
+                    },
+                  ]}
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  activeOpacity={0.75}
+                  accessibilityLabel="Customize Net Worth sources"
+                >
+                  <Ionicons
+                    name={hasNetWorthFilter ? 'eye-off-outline' : 'options-outline'}
+                    size={13}
+                    color={hasNetWorthFilter ? accent.hex : colors.textSecondary}
+                  />
+                  {netWorthExcludedCount > 0 && (
+                    <Text style={[styles.netWorthCustomizeBtnText, { color: accent.hex }]}>
+                      {netWorthExcludedCount} hidden
+                    </Text>
+                  )}
+                </TouchableOpacity>
               </View>
 
               {/* Hero Amount with colored arrow and (i) details button */}
@@ -1605,11 +1780,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                 </TouchableOpacity>
               )}
 
-              {totalCreditLimit > 0 && !isFutureMonth && (
+              {netWorthCreditLimit > 0 && !isFutureMonth && (
                 <View style={[styles.availCreditPill, { borderColor: colors.border, marginTop: 8 }]}>
                   <Ionicons name="card-outline" size={12} color={accent.hex} />
                   <Text style={styles.availCreditText}>
-                    Avail. Credit: ₹{totalAvailCredit.toLocaleString('en-IN', { maximumFractionDigits: 0 })} of ₹{totalCreditLimit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                    Avail. Credit: ₹{netWorthAvailCredit.toLocaleString('en-IN', { maximumFractionDigits: 0 })} of ₹{netWorthCreditLimit.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
                   </Text>
                 </View>
               )}
@@ -1618,63 +1793,78 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
           <View style={styles.netWorthDivider} />
 
-          {/* Net Worth Breakdown Row (Reverted clean single row) */}
+          {/* Net Worth Breakdown Row (Honoring Net Worth source selection) */}
           <View style={styles.breakdownRow}>
             <View style={styles.breakdownItem}>
-              <Text style={styles.breakdownLabel}>Cash & Bank</Text>
+              <Text style={styles.breakdownLabel} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
+                Cash & Bank
+              </Text>
               <Text style={[styles.breakdownValue, TYPOGRAPHY.tabularText]} numberOfLines={1} adjustsFontSizeToFit>
-                ₹{liquidTotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
+                ₹{netWorthLiquidTotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
               </Text>
             </View>
 
             <TouchableOpacity
-              style={styles.breakdownItem}
+              style={[styles.breakdownItem, netWorthExcludeLent && { opacity: 0.45 }]}
               onPress={() => navigation.navigate('Borrows')}
               activeOpacity={0.7}
             >
               <View style={styles.breakdownLabelRow}>
-                <Text style={styles.breakdownLabel}>Lent</Text>
+                <Text style={styles.breakdownLabel} numberOfLines={1}>Lent</Text>
                 <Ionicons name="chevron-forward" size={10} color={colors.textMuted} />
               </View>
               <Text
                 style={[
                   styles.breakdownValue,
                   TYPOGRAPHY.tabularText,
-                  { color: totalLent > 0 ? colors.success : colors.textSecondary },
+                  { color: netWorthLent > 0 ? colors.success : colors.textSecondary },
                 ]}
                 numberOfLines={1}
                 adjustsFontSizeToFit
               >
-                {totalLent > 0 ? `+₹${totalLent.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '₹0'}
+                {netWorthExcludeLent
+                  ? 'Hidden'
+                  : netWorthLent > 0
+                  ? `+₹${netWorthLent.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                  : '₹0'}
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
-              style={styles.breakdownItem}
+              style={[styles.breakdownItem, netWorthExcludeBorrowed && { opacity: 0.45 }]}
               onPress={() => navigation.navigate('Borrows')}
               activeOpacity={0.7}
             >
               <View style={styles.breakdownLabelRow}>
-                <Text style={styles.breakdownLabel}>Borrowed</Text>
+                <Text style={styles.breakdownLabel} numberOfLines={1}>Borrowed</Text>
                 <Ionicons name="chevron-forward" size={10} color={colors.textMuted} />
               </View>
               <Text
                 style={[
                   styles.breakdownValue,
                   TYPOGRAPHY.tabularText,
-                  { color: totalBorrowed > 0 ? colors.warning : colors.textSecondary },
+                  { color: netWorthBorrowed > 0 ? colors.warning : colors.textSecondary },
                 ]}
                 numberOfLines={1}
                 adjustsFontSizeToFit
               >
-                {totalBorrowed > 0 ? `−₹${totalBorrowed.toLocaleString('en-IN', { maximumFractionDigits: 0 })}` : '₹0'}
+                {netWorthExcludeBorrowed
+                  ? 'Hidden'
+                  : netWorthBorrowed > 0
+                  ? `−₹${netWorthBorrowed.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                  : '₹0'}
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
               style={styles.breakdownItem}
               onPress={() => {
-                if (creditAccounts.length > 0) {
+                if (netWorthCreditAccounts.length > 0) {
+                  navigation.navigate('AccountDetail', {
+                    accountId: netWorthCreditAccounts[0].id,
+                    selectedMonth,
+                  });
+                } else if (creditAccounts.length > 0) {
                   navigation.navigate('AccountDetail', {
                     accountId: creditAccounts[0].id,
                     selectedMonth,
@@ -1684,8 +1874,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               activeOpacity={0.7}
             >
               <View style={styles.breakdownLabelRow}>
-                <Text style={styles.breakdownLabel}>Card Dues</Text>
-                {creditAccounts.length > 0 && (
+                <Text style={styles.breakdownLabel} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.85}>
+                  Card Dues
+                </Text>
+                {(netWorthCreditAccounts.length > 0 || creditAccounts.length > 0) && (
                   <Ionicons name="chevron-forward" size={10} color={colors.textMuted} />
                 )}
               </View>
@@ -1695,7 +1887,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   TYPOGRAPHY.tabularText,
                   {
                     color:
-                      (creditCycleDues.billedDues > 0 || creditCycleDues.unbilledDues > 0 || creditCycleDues.totalDues > 0)
+                      (netWorthCreditCycleDues.billedDues > 0 || netWorthCreditCycleDues.unbilledDues > 0 || netWorthCreditCycleDues.totalDues > 0)
                         ? colors.warning
                         : colors.textSecondary,
                   },
@@ -1703,10 +1895,10 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                 numberOfLines={1}
                 adjustsFontSizeToFit
               >
-                {creditAccounts.length > 0
-                  ? creditCycleDues.isSplitActive
-                    ? `₹${creditCycleDues.billedDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + ₹${creditCycleDues.unbilledDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
-                    : `₹${creditCycleDues.totalDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                {netWorthCreditAccounts.length > 0
+                  ? netWorthCreditCycleDues.isSplitActive
+                    ? `₹${netWorthCreditCycleDues.billedDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })} + ₹${netWorthCreditCycleDues.unbilledDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
+                    : `₹${netWorthCreditCycleDues.totalDues.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`
                   : '₹0'}
               </Text>
             </TouchableOpacity>
@@ -1803,6 +1995,11 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   {Math.round(budgetPct * 100)}%
                 </Text>
               </View>
+              {excludedSpendingTotal > 0 && (
+                <Text style={[styles.excludedHintSubtext, { color: colors.textMuted }]}>
+                  Excludes ₹{excludedSpendingTotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })} hidden spend
+                </Text>
+              )}
             </View>
           ) : (
             <View style={styles.emptyCardContent}>
@@ -1938,11 +2135,34 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               )}
             </View>
             {isPastMonth || isFutureMonth ? null : (
-              <EditButton
-                size={26}
-                iconSize={13}
-                onPress={() => setSourcesManageVisible(true)}
-              />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                {accounts.length >= 2 && (
+                  <TouchableOpacity
+                    onPress={() =>
+                      navigation.navigate('AddTransaction', { prefillMode: 'transfer' })
+                    }
+                    style={[
+                      styles.moneySourcesTransferBtn,
+                      {
+                        borderColor: accent.hex + '55',
+                        backgroundColor: accent.hex + '14',
+                      },
+                    ]}
+                    activeOpacity={0.7}
+                    hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                  >
+                    <Ionicons name="swap-horizontal" size={12} color={accent.hex} />
+                    <Text style={[styles.moneySourcesTransferBtnText, { color: accent.hex }]}>
+                      Transfer
+                    </Text>
+                  </TouchableOpacity>
+                )}
+                <EditButton
+                  size={26}
+                  iconSize={13}
+                  onPress={() => setSourcesManageVisible(true)}
+                />
+              </View>
             )}
           </View>
 
@@ -2310,9 +2530,30 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         </View>
 
         {/* 6. Spending by Category Card */}
-        <View style={styles.card}>
+        <View
+          style={styles.card}
+          onLayout={(e) => {
+            const nextY = e.nativeEvent.layout.y;
+            spendingByCategoryYRef.current = nextY;
+            if (Date.now() < pendingScrollDeadlineRef.current) {
+              mainScrollRef.current?.scrollTo({
+                y: Math.max(0, nextY - 10),
+                animated: true,
+              });
+            }
+          }}
+        >
           <View style={styles.cardHeaderWithAction}>
-            <Text style={styles.cardHeaderLabel}>Spending by Category</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+              <Text style={styles.cardHeaderLabel}>Spending by Category</Text>
+              {showExcludedSpending && excludedSpendingTotal > 0 && (
+                <View style={[styles.showingExcludedPill, { backgroundColor: accent.hex + '1A', borderColor: accent.hex + '55' }]}>
+                  <Text style={[styles.showingExcludedPillText, { color: accent.hex }]}>
+                    INCLUDING ALL
+                  </Text>
+                </View>
+              )}
+            </View>
             <EditButton
               size={26}
               iconSize={13}
@@ -2392,6 +2633,61 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
               );
             })}
           </View>
+
+          {excludedSpendingTotal > 0 && (
+            <TouchableOpacity
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
+                setShowExcludedSpending((prev) => !prev);
+              }}
+              activeOpacity={0.75}
+              style={[
+                styles.excludedSummaryBanner,
+                {
+                  backgroundColor: showExcludedSpending ? accent.hex + '12' : colors.surfaceLight,
+                  borderColor: showExcludedSpending ? accent.hex + '55' : colors.border,
+                },
+              ]}
+            >
+              <View style={styles.excludedSummaryLeft}>
+                <Ionicons
+                  name={showExcludedSpending ? 'eye-outline' : 'eye-off-outline'}
+                  size={15}
+                  color={showExcludedSpending ? accent.hex : colors.textSecondary}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.excludedSummaryTitle, { color: colors.textPrimary }]} numberOfLines={1}>
+                    {showExcludedSpending
+                      ? `Showing ₹${excludedSpendingTotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })} excluded spend`
+                      : `Excluded: ₹${excludedSpendingTotal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`}
+                  </Text>
+                  <Text style={[styles.excludedSummarySub, { color: colors.textMuted }]} numberOfLines={1}>
+                    {excludedSpendingCategoryNames.length > 0
+                      ? excludedSpendingCategoryNames.join(', ')
+                      : `${excludedSpendingTxCount} ${excludedSpendingTxCount === 1 ? 'item' : 'items'} hidden`}
+                  </Text>
+                </View>
+              </View>
+              <View
+                style={[
+                  styles.excludedSummaryActionPill,
+                  {
+                    backgroundColor: showExcludedSpending ? colors.surface : accent.hex + '1A',
+                    borderColor: showExcludedSpending ? colors.border : accent.hex + '55',
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.excludedSummaryActionText,
+                    { color: showExcludedSpending ? colors.textSecondary : accent.hex },
+                  ]}
+                >
+                  {showExcludedSpending ? 'Hide' : 'Show'}
+                </Text>
+              </View>
+            </TouchableOpacity>
+          )}
         </View>
         </ScrollView>
       </View>
@@ -3055,6 +3351,26 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                     </Text>
                   </View>
                 )}
+
+                <View style={[styles.netWorthSourceToggleRow, { borderColor: colors.border, backgroundColor: colors.surfaceLight }]}>
+                  <View style={{ flex: 1, paddingRight: 12 }}>
+                    <Text style={[styles.netWorthSourceToggleTitle, { color: colors.textPrimary }]}>
+                      Include in Total Net Worth
+                    </Text>
+                    <Text style={[styles.netWorthSourceToggleSub, { color: colors.textMuted }]}>
+                      Turn off to track this source without counting its balance in Total Net Worth
+                    </Text>
+                  </View>
+                  <Switch
+                    value={editIncludeInNetWorth}
+                    onValueChange={(val) => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setEditIncludeInNetWorth(val);
+                    }}
+                    trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                    thumbColor={editIncludeInNetWorth ? accent.hex : colors.textMuted}
+                  />
+                </View>
               </ScrollView>
 
               {/* Fixed Bottom Action Bar (Add/Edit) */}
@@ -3333,8 +3649,15 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
 
             <View style={styles.managerHeaderCenter}>
               <Text style={styles.managerTitle}>Manage Categories</Text>
-              <Text style={styles.managerSubtitle}>
-                {(manageCategoryTab === 'income' ? incomeCategories.length : categories.length)} {manageCategoryTab} categories • Hold = to drag & rearrange
+              <Text
+                style={styles.managerSubtitle}
+                numberOfLines={1}
+                adjustsFontSizeToFit
+                minimumFontScale={0.85}
+              >
+                {manageCategoryTab === 'income'
+                  ? `${incomeCategories.length} income categories • Hold = to drag`
+                  : `${categories.length} expense categories • Hold = to drag`}
               </Text>
             </View>
 
@@ -3542,7 +3865,7 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                   onReorder={manageCategoryTab === 'income' ? reorderIncomeCategories : reorderCategories}
                   colors={colors}
                   accentColor={accent.hex}
-                  itemHeight={64}
+                  itemHeight={manageCategoryTab === 'expense' ? 78 : 66}
                   gap={8}
                   onDragBegin={() => setIsCategoriesDragging(true)}
                   onDragEnd={() => setIsCategoriesDragging(false)}
@@ -3552,10 +3875,13 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                         ? incomeCategoryMap[cat] || 0
                         : categorySpendingMap[cat] || 0;
                     const catIcon = getCategoryIconProps(cat, manageCategoryTab);
+                    const isHiddenFromChart =
+                      manageCategoryTab === 'expense' &&
+                      isCategoryExcludedFromSpending(cat, excludedSpendingCategories);
 
                     return (
                       <TouchableOpacity
-                        style={styles.draggableContentRow}
+                        style={[styles.draggableContentRow, isHiddenFromChart && { opacity: 0.65 }]}
                         onPress={() => handleStartEditCategory(cat)}
                         activeOpacity={0.7}
                       >
@@ -3564,54 +3890,117 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
                         </View>
 
                         <View style={styles.managerItemTextCol}>
-                          <Text style={styles.managerItemName} numberOfLines={1}>
+                          <Text style={styles.managerItemName} numberOfLines={1} ellipsizeMode="tail">
                             {cat}
                           </Text>
-                          <View style={styles.managerItemMetaRow}>
+                          <Text
+                            style={[
+                              styles.managerItemBalance,
+                              TYPOGRAPHY.tabularText,
+                              {
+                                color:
+                                  amt > 0
+                                    ? manageCategoryTab === 'income'
+                                      ? colors.income
+                                      : accent.hex
+                                    : colors.textMuted,
+                              },
+                            ]}
+                            numberOfLines={1}
+                            ellipsizeMode="tail"
+                          >
+                            ₹{amt.toLocaleString('en-IN', { maximumFractionDigits: 0 })}{' '}
                             <Text style={styles.managerItemType}>
-                              {manageCategoryTab === 'income' ? 'Received this month' : 'Spent this month'}
+                              {manageCategoryTab === 'income' ? 'received' : 'spent'}
                             </Text>
-                            <Text style={styles.managerItemBullet}>•</Text>
-                            <Text
-                              style={[
-                                styles.managerItemBalance,
-                                TYPOGRAPHY.tabularText,
-                                {
-                                  color:
-                                    amt > 0
-                                      ? manageCategoryTab === 'income'
-                                        ? colors.income
-                                        : accent.hex
-                                      : colors.textMuted,
-                                },
-                              ]}
-                            >
-                              ₹{amt.toLocaleString('en-IN', { maximumFractionDigits: 0 })}
-                            </Text>
-                          </View>
+                          </Text>
                         </View>
                       </TouchableOpacity>
                     );
                   }}
-                  renderActions={(cat) => (
-                    <View style={styles.managerItemActions}>
-                      <EditButton
-                        size={28}
-                        iconSize={14}
-                        onPress={() => handleStartEditCategory(cat)}
-                      />
+                  renderActions={(cat) => {
+                    const isHiddenFromChart =
+                      manageCategoryTab === 'expense' &&
+                      isCategoryExcludedFromSpending(cat, excludedSpendingCategories);
+                    const isFallbackCategory =
+                      cat.toLowerCase() === 'other' || cat.toLowerCase() === 'others';
 
-                      {cat.toLowerCase() !== 'other' && cat.toLowerCase() !== 'others' && (
+                    if (manageCategoryTab === 'income') {
+                      return (
+                        <View style={styles.managerItemActions}>
+                          <EditButton
+                            size={28}
+                            iconSize={14}
+                            onPress={() => handleStartEditCategory(cat)}
+                          />
+                          {!isFallbackCategory && (
+                            <TouchableOpacity
+                              onPress={() => setCategoryDeleteTarget(cat)}
+                              style={[styles.managerCircleBtn, styles.managerDeleteCircleBtn]}
+                              hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                            >
+                              <Ionicons name="trash-outline" size={14} color={colors.alert} />
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      );
+                    }
+
+                    return (
+                      <View style={styles.categoryActionsStack}>
+                        <View style={styles.categoryActionsTopRow}>
+                          <EditButton
+                            size={26}
+                            iconSize={13}
+                            onPress={() => handleStartEditCategory(cat)}
+                          />
+                          {!isFallbackCategory && (
+                            <TouchableOpacity
+                              onPress={() => setCategoryDeleteTarget(cat)}
+                              style={[styles.categorySmallIconBtn, styles.managerDeleteCircleBtn]}
+                              hitSlop={{ top: 6, bottom: 6, left: 4, right: 4 }}
+                            >
+                              <Ionicons name="trash-outline" size={13} color={colors.alert} />
+                            </TouchableOpacity>
+                          )}
+                        </View>
+
                         <TouchableOpacity
-                          onPress={() => setCategoryDeleteTarget(cat)}
-                          style={[styles.managerCircleBtn, styles.managerDeleteCircleBtn]}
-                          hitSlop={{ top: 8, bottom: 8, left: 4, right: 4 }}
+                          onPress={() => {
+                            Haptics.selectionAsync().catch(() => {});
+                            toggleCategorySpendingVisibility(cat);
+                          }}
+                          style={[
+                            styles.categoryChartPill,
+                            {
+                              backgroundColor: isHiddenFromChart ? accent.hex + '18' : colors.surfaceLight,
+                              borderColor: isHiddenFromChart ? accent.hex + '66' : colors.border,
+                            },
+                          ]}
+                          hitSlop={{ top: 4, bottom: 6, left: 6, right: 4 }}
+                          accessibilityLabel={
+                            isHiddenFromChart
+                              ? `Show ${cat} in Spending chart`
+                              : `Hide ${cat} from Spending chart`
+                          }
                         >
-                          <Ionicons name="trash-outline" size={14} color={colors.alert} />
+                          <Ionicons
+                            name={isHiddenFromChart ? 'eye-off-outline' : 'eye-outline'}
+                            size={12}
+                            color={isHiddenFromChart ? accent.hex : colors.textSecondary}
+                          />
+                          <Text
+                            style={[
+                              styles.categoryChartPillText,
+                              { color: isHiddenFromChart ? accent.hex : colors.textSecondary },
+                            ]}
+                          >
+                            {isHiddenFromChart ? 'Hidden' : 'In chart'}
+                          </Text>
                         </TouchableOpacity>
-                      )}
-                    </View>
-                  )}
+                      </View>
+                    );
+                  }}
                 />
               )}
             </KeyboardAwareScrollView>
@@ -3724,6 +4113,215 @@ export const DashboardScreen: React.FC<DashboardScreenProps> = ({ navigation, ro
         month={selectedMonth}
         onClose={() => setUnlockModalVisible(false)}
       />
+
+      {/* CUSTOMIZE NET WORTH MODAL */}
+      <Modal
+        visible={netWorthCustomizeVisible}
+        animationType="slide"
+        statusBarTranslucent
+        presentationStyle="fullScreen"
+        onRequestClose={() => setNetWorthCustomizeVisible(false)}
+      >
+        <View style={[styles.fullScreenModal, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
+          <View style={styles.managerHeader}>
+            <TouchableOpacity
+              onPress={() => setNetWorthCustomizeVisible(false)}
+              style={styles.managerCloseBtn}
+              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+            >
+              <Ionicons name="close" size={20} color={colors.textPrimary} />
+            </TouchableOpacity>
+
+            <View style={styles.managerHeaderCenter}>
+              <Text style={styles.managerTitle}>Customize Net Worth</Text>
+              <Text style={styles.managerSubtitle}>
+                Choose which Money Sources &amp; Loans count toward Total Net Worth
+              </Text>
+            </View>
+
+            {hasNetWorthFilter ? (
+              <TouchableOpacity
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  resetNetWorthFilters();
+                }}
+                style={styles.managerCloseBtn}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                accessibilityLabel="Include all in Net Worth"
+              >
+                <Ionicons name="refresh-outline" size={18} color={accent.hex} />
+              </TouchableOpacity>
+            ) : (
+              <View style={{ width: 36 }} />
+            )}
+          </View>
+
+          <ScrollView
+            style={styles.managerScroll}
+            contentContainerStyle={{ padding: SPACING.lg, paddingBottom: 110, gap: 14 }}
+            showsVerticalScrollIndicator={false}
+          >
+            <View style={[styles.nwPreviewCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
+              <Text style={[styles.nwPreviewEyebrow, { color: colors.textMuted }]}>
+                RESULTING NET WORTH ({formattedMonthLabel.toUpperCase()})
+              </Text>
+              <Text style={[styles.nwPreviewValue, TYPOGRAPHY.tabularText, { color: colors.textPrimary }]}>
+                {formattedNetWorth}
+              </Text>
+              <Text style={[styles.nwPreviewSub, { color: colors.textSecondary }]}>
+                All real balances stay intact in Money Sources &amp; Borrows.
+              </Text>
+            </View>
+
+            <Text style={styles.inputSectionLabel}>MONEY SOURCES</Text>
+            {effectiveAccounts.map((acc) => {
+              const { title, subtitle } = getAccountDisplay(acc);
+              const isIncluded = !netWorthExcludedAccountIds.includes(acc.id);
+              const effectiveBal =
+                isPastMonth || isFutureMonth
+                  ? Number(acc.current_balance || 0)
+                  : getEffectiveAccountBalance(acc);
+              const displayAmt =
+                acc.type === 'credit_card'
+                  ? `₹${Math.abs(Math.min(0, effectiveBal)).toLocaleString('en-IN', { maximumFractionDigits: 0 })} Due`
+                  : `₹${effectiveBal.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+
+              return (
+                <TouchableOpacity
+                  key={acc.id}
+                  activeOpacity={0.75}
+                  onPress={() => {
+                    Haptics.selectionAsync().catch(() => {});
+                    setAccountIncludedInNetWorth(acc.id, !isIncluded);
+                  }}
+                  style={[
+                    styles.nwToggleRow,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: isIncluded ? colors.border : colors.border,
+                      opacity: isIncluded ? 1 : 0.65,
+                    },
+                  ]}
+                >
+                  <BankLogo account={acc} name={title} size={34} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text style={[styles.nwToggleTitle, { color: colors.textPrimary }]} numberOfLines={1}>
+                      {title}
+                    </Text>
+                    <Text style={[styles.nwToggleSub, TYPOGRAPHY.tabularText, { color: colors.textMuted }]} numberOfLines={1}>
+                      {subtitle} • {displayAmt}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={isIncluded}
+                    onValueChange={(val) => {
+                      Haptics.selectionAsync().catch(() => {});
+                      setAccountIncludedInNetWorth(acc.id, val);
+                    }}
+                    trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                    thumbColor={isIncluded ? accent.hex : colors.textMuted}
+                  />
+                </TouchableOpacity>
+              );
+            })}
+
+            <Text style={[styles.inputSectionLabel, { marginTop: 6 }]}>LOANS &amp; BORROWS</Text>
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setNetWorthFilter({ excludeLent: !netWorthExcludeLent });
+              }}
+              style={[
+                styles.nwToggleRow,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  opacity: netWorthExcludeLent ? 0.65 : 1,
+                },
+              ]}
+            >
+              <View style={[styles.nwLoanIconBadge, { backgroundColor: `${colors.success}18` }]}>
+                <Ionicons name="arrow-up-circle" size={18} color={colors.success} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.nwToggleTitle, { color: colors.textPrimary }]}>
+                  Lent (Receivable)
+                </Text>
+                <Text style={[styles.nwToggleSub, TYPOGRAPHY.tabularText, { color: colors.textMuted }]}>
+                  +₹{totalLent.toLocaleString('en-IN', { maximumFractionDigits: 0 })} across {pendingLentCount} {pendingLentCount === 1 ? 'person' : 'people'}
+                </Text>
+              </View>
+              <Switch
+                value={!netWorthExcludeLent}
+                onValueChange={(val) => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setNetWorthFilter({ excludeLent: !val });
+                }}
+                trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                thumbColor={!netWorthExcludeLent ? accent.hex : colors.textMuted}
+              />
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              activeOpacity={0.75}
+              onPress={() => {
+                Haptics.selectionAsync().catch(() => {});
+                setNetWorthFilter({ excludeBorrowed: !netWorthExcludeBorrowed });
+              }}
+              style={[
+                styles.nwToggleRow,
+                {
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  opacity: netWorthExcludeBorrowed ? 0.65 : 1,
+                },
+              ]}
+            >
+              <View style={[styles.nwLoanIconBadge, { backgroundColor: `${colors.warning}18` }]}>
+                <Ionicons name="arrow-down-circle" size={18} color={colors.warning} />
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text style={[styles.nwToggleTitle, { color: colors.textPrimary }]}>
+                  Borrowed (Payable)
+                </Text>
+                <Text style={[styles.nwToggleSub, TYPOGRAPHY.tabularText, { color: colors.textMuted }]}>
+                  −₹{totalBorrowed.toLocaleString('en-IN', { maximumFractionDigits: 0 })} across {pendingBorrowedCount} {pendingBorrowedCount === 1 ? 'person' : 'people'}
+                </Text>
+              </View>
+              <Switch
+                value={!netWorthExcludeBorrowed}
+                onValueChange={(val) => {
+                  Haptics.selectionAsync().catch(() => {});
+                  setNetWorthFilter({ excludeBorrowed: !val });
+                }}
+                trackColor={{ false: colors.border, true: accent.hex + '66' }}
+                thumbColor={!netWorthExcludeBorrowed ? accent.hex : colors.textMuted}
+              />
+            </TouchableOpacity>
+          </ScrollView>
+
+          <View style={[styles.managerBottomBar, { paddingBottom: Math.max(insets.bottom, 20), flexDirection: 'row', gap: 10 }]}>
+            {hasNetWorthFilter && (
+              <TouchableOpacity
+                onPress={() => {
+                  Haptics.selectionAsync().catch(() => {});
+                  resetNetWorthFilters();
+                }}
+                style={[styles.modalCancelPillBtn, { flex: 0.45 }]}
+              >
+                <Text style={styles.modalCancelPillBtnText}>Include All</Text>
+              </TouchableOpacity>
+            )}
+            <TactileButton
+              onPress={() => setNetWorthCustomizeVisible(false)}
+              style={[styles.managerPrimaryAddBtn, { flex: 1, backgroundColor: accent.hex }]}
+            >
+              <Text style={styles.managerPrimaryAddBtnText}>Done</Text>
+            </TactileButton>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -4032,25 +4630,25 @@ function getStyles(colors: ThemeColors) {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    flexWrap: 'wrap',
-    gap: SPACING.sm,
+    gap: 6,
   },
   breakdownItem: {
-    flex: 1,
-    minWidth: 70,
+    flexGrow: 1,
+    flexShrink: 1,
+    minWidth: 0,
   },
   breakdownLabelRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 3,
+    gap: 2,
     marginBottom: 2,
   },
   breakdownLabel: {
     color: colors.textMuted,
-    fontSize: 10,
+    fontSize: 9.5,
     fontWeight: '600',
     textTransform: 'uppercase',
-    letterSpacing: 0.5,
+    letterSpacing: 0.3,
   },
   breakdownValue: {
     color: colors.textPrimary,
@@ -4427,6 +5025,19 @@ function getStyles(colors: ThemeColors) {
     borderWidth: 1,
   },
   payBillActionPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  moneySourcesTransferBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  moneySourcesTransferBtnText: {
     fontSize: 11,
     fontWeight: '700',
   },
@@ -5517,6 +6128,167 @@ function getStyles(colors: ThemeColors) {
     fontSize: 12,
     lineHeight: 17,
     flex: 1,
+  },
+  netWorthCustomizeBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    height: 26,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  netWorthCustomizeBtnText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  excludedHintSubtext: {
+    fontSize: 10.5,
+    fontWeight: '600',
+    marginTop: 6,
+  },
+  showingExcludedPill: {
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  showingExcludedPillText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    letterSpacing: 0.5,
+  },
+  excludedSummaryBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: SPACING.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  excludedSummaryLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 9,
+    flex: 1,
+    minWidth: 0,
+  },
+  excludedSummaryTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  excludedSummarySub: {
+    fontSize: 11,
+    marginTop: 1,
+  },
+  excludedSummaryActionPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  excludedSummaryActionText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  categoryActionsStack: {
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    gap: 5,
+  },
+  categoryActionsTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  categorySmallIconBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 6,
+    backgroundColor: colors.surfaceLight,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  categoryChartPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+    height: 24,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  categoryChartPillText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+  },
+  netWorthSourceToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginTop: SPACING.md,
+  },
+  netWorthSourceToggleTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  netWorthSourceToggleSub: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 2,
+  },
+  nwPreviewCard: {
+    borderWidth: 1,
+    borderRadius: 12,
+    padding: SPACING.md,
+  },
+  nwPreviewEyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.8,
+  },
+  nwPreviewValue: {
+    fontSize: 26,
+    fontWeight: '800',
+    marginTop: 4,
+  },
+  nwPreviewSub: {
+    fontSize: 11,
+    marginTop: 4,
+  },
+  nwToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    borderWidth: 1,
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+  },
+  nwToggleTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  nwToggleSub: {
+    fontSize: 11.5,
+    marginTop: 2,
+  },
+  nwLoanIconBadge: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
 });
 }

@@ -5,6 +5,7 @@
 
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import NetInfo from '@react-native-community/netinfo';
 import { supabase } from './supabase';
 import { TransactionType } from '../types/database';
 import { useSettingsStore, getGeminiStorageKey, LEGACY_GEMINI_API_KEY_STORAGE_KEY } from '../store/settingsStore';
@@ -118,8 +119,159 @@ const FALLBACK_MODEL_CANDIDATES = [
   'gemini-3.1-flash-lite',
   'gemini-flash-lite-latest',
   'gemini-flash-latest',
+  'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
   'gemini-2.5-pro',
 ];
+
+const NETWORK_OR_DNS_ERROR_RE =
+  /unknownhostexception|unable to resolve host|no address associated with hostname|fetch failed|network request failed|failed to fetch|timed out|timeout|econnrefused|enotfound|eai_again|eai_nodata|socket|connection reset|abort/i;
+
+function isNetworkOrDnsError(err: unknown): boolean {
+  if (!err) return false;
+  const msg = String((err as any)?.message || err || '');
+  return NETWORK_OR_DNS_ERROR_RE.test(msg);
+}
+
+function formatFriendlyNetworkError(err: unknown, isOfflineHint: boolean = false): string {
+  if (isOfflineHint) {
+    return 'You are offline. Connect to the internet and try again.';
+  }
+  const msg = String((err as any)?.message || err || '').toLowerCase();
+  if (
+    msg.includes('unknownhostexception') ||
+    msg.includes('unable to resolve host') ||
+    msg.includes('no address associated with hostname') ||
+    msg.includes('enotfound') ||
+    msg.includes('eai_')
+  ) {
+    return 'Unable to reach Gemini AI. Check your internet or Private DNS and try again.';
+  }
+  if (msg.includes('timed out') || msg.includes('timeout') || msg.includes('abort')) {
+    return 'Gemini AI request timed out. Please try again.';
+  }
+  return 'Network error communicating with Gemini AI. Please try again.';
+}
+
+async function checkIsDeviceOffline(): Promise<boolean> {
+  try {
+    const state = await NetInfo.fetch();
+    return state.isConnected === false;
+  } catch {
+    return false;
+  }
+}
+
+const sleepMs = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+interface SimpleHttpResponse {
+  ok: boolean;
+  status: number;
+  json: () => Promise<any>;
+  text: () => Promise<string>;
+}
+
+/**
+ * React Native XMLHttpRequest transport fallback when Expo's OkHttp fetch hits stale
+ * socket/DNS state after background freeze or network handoff.
+ */
+function xhrRequest(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+  timeoutMs: number = 25000
+): Promise<SimpleHttpResponse> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(init.method || 'GET', url, true);
+    xhr.timeout = timeoutMs;
+
+    if (init.headers) {
+      for (const [k, v] of Object.entries(init.headers)) {
+        xhr.setRequestHeader(k, v);
+      }
+    }
+
+    xhr.onload = () => {
+      const responseText = xhr.responseText || '';
+      const status = xhr.status || 0;
+      if (status === 0) {
+        reject(new Error('Network request failed'));
+        return;
+      }
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        text: async () => responseText,
+        json: async () => JSON.parse(responseText),
+      });
+    };
+
+    xhr.onerror = () => reject(new Error('Network request failed'));
+    xhr.ontimeout = () => reject(new Error('Request timed out'));
+    xhr.onabort = () => reject(new Error('Request aborted'));
+
+    xhr.send(init.body ?? null);
+  });
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+  timeoutMs: number = 25000
+): Promise<SimpleHttpResponse> {
+  if (typeof AbortController === 'undefined') {
+    return await fetch(url, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Performs fetch with automatic retries for transient Android DNS / Private DNS / socket drops
+ * and an XHR transport fallback on React Native.
+ */
+async function resilientFetch(
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string } = {},
+  options: { retries?: number; timeoutMs?: number } = {}
+): Promise<SimpleHttpResponse> {
+  const maxRetries = options.retries ?? 2;
+  const timeoutMs = options.timeoutMs ?? 25000;
+
+  if (await checkIsDeviceOffline()) {
+    const offlineErr = new Error('Device is offline');
+    (offlineErr as any).isOffline = true;
+    throw offlineErr;
+  }
+
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      if (attempt === 1 && typeof XMLHttpRequest !== 'undefined') {
+        return await xhrRequest(url, init, timeoutMs);
+      }
+      return await fetchWithTimeout(url, init, timeoutMs);
+    } catch (err) {
+      lastErr = err;
+      if (!isNetworkOrDnsError(err) || attempt === maxRetries) {
+        break;
+      }
+      if (await checkIsDeviceOffline()) {
+        const offlineErr = new Error('Device is offline');
+        (offlineErr as any).isOffline = true;
+        throw offlineErr;
+      }
+      await sleepMs(attempt === 0 ? 550 : 1200);
+    }
+  }
+
+  throw lastErr;
+}
 
 /**
  * Dynamically queries Google Generative Language API ListModels endpoint
@@ -134,19 +286,25 @@ export async function resolveWorkingGeminiModel(
     return cachedWorkingModel;
   }
 
+  if (await checkIsDeviceOffline()) {
+    return { model: 'gemini-3.5-flash-lite', apiVersion: 'v1beta' };
+  }
+
   // 1. Attempt ListModels on v1beta, then v1
   for (const apiVersion of ['v1beta', 'v1'] as const) {
     try {
       // Try query-param auth only (passing both query param and header can trigger 400 Bad Request)
       let listUrl = `https://generativelanguage.googleapis.com/${apiVersion}/models?key=${encodeURIComponent(apiKey)}`;
-      let res = await fetch(listUrl);
+      let res = await resilientFetch(listUrl, {}, { retries: 1, timeoutMs: 12000 });
 
       // If query-param is rejected, try header auth only
       if (!res.ok) {
         listUrl = `https://generativelanguage.googleapis.com/${apiVersion}/models`;
-        res = await fetch(listUrl, {
-          headers: { 'x-goog-api-key': apiKey },
-        });
+        res = await resilientFetch(
+          listUrl,
+          { headers: { 'x-goog-api-key': apiKey } },
+          { retries: 1, timeoutMs: 12000 }
+        );
       }
 
       if (res.ok) {
@@ -183,7 +341,10 @@ export async function resolveWorkingGeminiModel(
           }
         }
       }
-    } catch {
+    } catch (err) {
+      if (isNetworkOrDnsError(err)) {
+        break;
+      }
       // Continue to next version
     }
   }
@@ -208,14 +369,16 @@ export async function validateGeminiApiKey(
     for (const apiVersion of ['v1beta', 'v1'] as const) {
       // Try query-param auth only
       let listUrl = `https://generativelanguage.googleapis.com/${apiVersion}/models?key=${encodeURIComponent(apiKey)}`;
-      let res = await fetch(listUrl);
+      let res = await resilientFetch(listUrl, {}, { retries: 2, timeoutMs: 15000 });
 
       // Try header auth only if query param failed
       if (!res.ok) {
         listUrl = `https://generativelanguage.googleapis.com/${apiVersion}/models`;
-        res = await fetch(listUrl, {
-          headers: { 'x-goog-api-key': apiKey },
-        });
+        res = await resilientFetch(
+          listUrl,
+          { headers: { 'x-goog-api-key': apiKey } },
+          { retries: 1, timeoutMs: 15000 }
+        );
       }
 
       if (res.ok) {
@@ -259,6 +422,9 @@ export async function validateGeminiApiKey(
     }
     return { valid: false, error: testRes.message || 'Could not validate key with Google Gemini.' };
   } catch (err: any) {
+    if ((err as any)?.isOffline || isNetworkOrDnsError(err)) {
+      return { valid: false, error: formatFriendlyNetworkError(err, (err as any)?.isOffline === true) };
+    }
     return { valid: false, error: err?.message || 'Network error connecting to Google Gemini.' };
   }
 }
@@ -316,7 +482,7 @@ async function callGeminiDirect(
     for (const attempt of candidateAttempts) {
       const geminiUrl = `https://generativelanguage.googleapis.com/${attempt.apiVersion}/models/${attempt.model}:generateContent?key=${encodeURIComponent(cleanedKey)}`;
 
-      let response = await fetch(geminiUrl, {
+      let response = await resilientFetch(geminiUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -327,7 +493,7 @@ async function callGeminiDirect(
       // If query-param auth was rejected, try header auth only
       if (response.status === 401 || response.status === 403) {
         const headerUrl = `https://generativelanguage.googleapis.com/${attempt.apiVersion}/models/${attempt.model}:generateContent`;
-        const retryRes = await fetch(headerUrl, {
+        const retryRes = await resilientFetch(headerUrl, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -452,6 +618,13 @@ async function callGeminiDirect(
       message: lastErrorMessage || `Gemini API returned error code ${lastErrorStatus || 500}.`,
     };
   } catch (err: any) {
+    if ((err as any)?.isOffline || isNetworkOrDnsError(err)) {
+      return {
+        success: false,
+        error: 'GENERIC_ERROR',
+        message: formatFriendlyNetworkError(err, (err as any)?.isOffline === true),
+      };
+    }
     return {
       success: false,
       error: 'GENERIC_ERROR',
@@ -1054,6 +1227,14 @@ export async function getSpendingOverviewWithGemini(
   }
 
   try {
+    if (await checkIsDeviceOffline()) {
+      return {
+        success: false,
+        error: 'GENERIC_ERROR',
+        message: 'You are offline. Connect to the internet and try again.',
+      };
+    }
+
     const apiKey = await resolveGeminiApiKey();
     if (!apiKey) {
       return {
@@ -1063,23 +1244,35 @@ export async function getSpendingOverviewWithGemini(
       };
     }
 
-    // Try Supabase Edge Function first
-    try {
-      const { data, error } = await supabase.functions.invoke('ask-gemini', {
-        body: {
-          action: 'spending_overview',
-          summary,
-        },
-      });
+    // Try Supabase Edge Function first (with 1 brief retry on transient network drop)
+    for (let edgeAttempt = 0; edgeAttempt < 2; edgeAttempt++) {
+      try {
+        const { data, error } = await supabase.functions.invoke('ask-gemini', {
+          body: {
+            action: 'spending_overview',
+            summary,
+          },
+        });
 
-      if (!error && data?.success && data?.data) {
-        return {
-          success: true,
-          data: cleanAndCapOverviewText(String(data.data), 120),
-        };
+        if (!error && data?.success && data?.data) {
+          return {
+            success: true,
+            data: cleanAndCapOverviewText(String(data.data), 50),
+          };
+        }
+
+        if (error && isNetworkOrDnsError(error) && edgeAttempt === 0) {
+          await sleepMs(500);
+          continue;
+        }
+        break;
+      } catch (edgeErr) {
+        if (isNetworkOrDnsError(edgeErr) && edgeAttempt === 0) {
+          await sleepMs(500);
+          continue;
+        }
+        break;
       }
-    } catch {
-      // Fall through to direct call
     }
 
     // Direct Gemini fallback with Tuned Prompt
@@ -1097,14 +1290,14 @@ ${JSON.stringify(summary, null, 2)}
       let text = String(directRes.data).trim();
       const words = text.split(/\s+/).filter(Boolean);
 
-      // Check if wildly over length (> 125 words)
-      const isWildlyOver = words.length > 125;
+      // Check if over length (> 55 words)
+      const isWildlyOver = words.length > 55;
 
       if (isWildlyOver) {
         const retryRes = await callGeminiDirect(
           apiKey,
           buildPrompt(
-            `Your previous response was ${words.length} words. Re-generate strictly under 100 words in 2-3 natural sentences without any headings or labels.`
+            `Your previous response was ${words.length} words. Re-generate strictly under 45 words in 1-2 crisp sentences without any headings or labels.`
           ),
           undefined,
           false
@@ -1114,7 +1307,7 @@ ${JSON.stringify(summary, null, 2)}
         }
       }
 
-      const capped = cleanAndCapOverviewText(text, 120);
+      const capped = cleanAndCapOverviewText(text, 50);
       return {
         success: true,
         data: capped,
@@ -1127,6 +1320,13 @@ ${JSON.stringify(summary, null, 2)}
       message: directRes.message || 'Failed to generate spending overview.',
     };
   } catch (err: any) {
+    if ((err as any)?.isOffline || isNetworkOrDnsError(err)) {
+      return {
+        success: false,
+        error: 'GENERIC_ERROR',
+        message: formatFriendlyNetworkError(err, (err as any)?.isOffline === true),
+      };
+    }
     return {
       success: false,
       error: 'GENERIC_ERROR',

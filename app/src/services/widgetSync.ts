@@ -96,6 +96,15 @@ export const syncWidgetsNow = async (force = false): Promise<boolean> => {
     selectedMonth: finance.selectedMonth,
     cachedCurrentMonthBudgetLimit: cachedLimit,
     accentHex: settings.accent?.hex || settings.colors?.primary || '#6366F1',
+    spendingFilter: {
+      excludedCategories: finance.excludedSpendingCategories,
+      excludedTxIds: finance.excludedSpendingTxIds,
+    },
+    netWorthFilter: {
+      excludedAccountIds: finance.netWorthExcludedAccountIds,
+      excludeLent: finance.netWorthExcludeLent,
+      excludeBorrowed: finance.netWorthExcludeBorrowed,
+    },
   });
 
   const { updatedAt: _omit, ...comparable } = payload;

@@ -1,7 +1,8 @@
 // web/src/components/ManageCategoriesModal.tsx
 import React, { useEffect, useState } from 'react';
-import { X, Plus, Edit3, Trash2, ArrowUp, ArrowDown, RotateCcw, Check } from 'lucide-react';
+import { X, Plus, Edit3, Trash2, ArrowUp, ArrowDown, RotateCcw, Check, Eye, EyeOff } from 'lucide-react';
 import { useFinanceStore } from '../store/financeStore';
+import { isCategoryExcludedFromSpending } from '@shared/utils/financeMath';
 import {
   getCategoryLucideIcon,
   getCategoryColorStyle,
@@ -37,6 +38,8 @@ const ManageCategoriesDialog: React.FC<{
     reorderCategories,
     resetCategoriesToDefault,
     incomeCategories,
+    excludedSpendingCategories,
+    toggleCategorySpendingVisibility,
     addIncomeCategory,
     updateIncomeCategory,
     removeIncomeCategory,
@@ -202,11 +205,15 @@ const ManageCategoriesDialog: React.FC<{
               const Icon = getCategoryLucideIcon(cat, activeTab);
               const style = getCategoryColorStyle(cat, activeTab, effectiveTheme);
               const isFallback = cat.toLowerCase() === 'other' || cat.toLowerCase() === 'others';
+              const isHiddenFromChart =
+                !isIncomeTab && isCategoryExcludedFromSpending(cat, excludedSpendingCategories);
 
               return (
                 <div
                   key={cat}
-                  className="flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-[var(--surface-elevated)]/55 border border-[var(--border)]"
+                  className={`flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl bg-[var(--surface-elevated)]/55 border border-[var(--border)] ${
+                    isHiddenFromChart ? 'opacity-70' : ''
+                  }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
                     <div
@@ -233,13 +240,42 @@ const ManageCategoriesDialog: React.FC<{
                         </button>
                       </div>
                     ) : (
-                      <span className="text-sm font-medium text-[var(--text-primary)] truncate">
-                        {cat}
-                      </span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="text-sm font-medium text-[var(--text-primary)] truncate">
+                          {cat}
+                        </span>
+                        {isHiddenFromChart ? (
+                          <span className="px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)] shrink-0">
+                            Hidden from chart
+                          </span>
+                        ) : null}
+                      </div>
                     )}
                   </div>
 
                   <div className="flex items-center gap-1 shrink-0">
+                    {!isIncomeTab ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleCategorySpendingVisibility(cat)}
+                        className={`p-1.5 rounded-lg cursor-pointer transition ${
+                          isHiddenFromChart
+                            ? 'text-[var(--accent)] bg-[var(--accent-muted)]'
+                            : 'text-[var(--text-secondary)] hover:bg-[var(--surface)]'
+                        }`}
+                        title={
+                          isHiddenFromChart
+                            ? 'Hidden from Spending chart (click to show)'
+                            : 'Visible in Spending chart (click to hide)'
+                        }
+                      >
+                        {isHiddenFromChart ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => moveCategory(idx, -1)}

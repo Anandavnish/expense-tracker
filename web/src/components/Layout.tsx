@@ -21,7 +21,7 @@ import { useAuthStore } from '../store/authStore';
 import type { LayoutOutletContext } from './layoutContext';
 
 interface LayoutProps {
-  onOpenAddTransaction: (defaultAccountId?: string) => void;
+  onOpenAddTransaction: (defaultAccountId?: string, defaultMode?: 'transfer') => void;
 }
 
 const SIDEBAR_COLLAPSED_KEY = '@web_sidebar_collapsed_v1';

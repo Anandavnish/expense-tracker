@@ -10,7 +10,11 @@ import { SettingsScreen } from '../screens/main/SettingsScreen';
 import { useSettingsStore } from '../store/settingsStore';
 
 export type MainTabsParamList = {
-  Dashboard: { openManageCategories?: boolean } | undefined;
+  Dashboard: {
+    openManageCategories?: boolean;
+    scrollToSection?: 'spending_by_category';
+    scrollToken?: number;
+  } | undefined;
   Transactions: undefined;
   Budgets: undefined;
   Settings: { openGeminiKey?: boolean | number } | undefined;

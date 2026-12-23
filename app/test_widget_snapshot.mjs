@@ -258,4 +258,59 @@ assert.equal(overBudget.budgetPercentLabel, '150%');
 assert.equal(overBudget.budgetRemainingCompactText, '₹2K over');
 console.log('✅ Test 5 Passed: Over-budget status and capped progress percentage');
 
+// Test 6: Spending exclusions & Net Worth customization reflected consistently in widgets
+const filteredSnap = buildWidgetSnapshotPayload({
+  isSignedIn: true,
+  accounts,
+  transactions: [
+    ...transactions,
+    {
+      id: 't-fee',
+      user_id: 'u1',
+      account_id: 'bank-1',
+      type: 'expense',
+      amount: 75000,
+      category: 'Academic Fee',
+      date: '2026-12-07',
+    },
+    {
+      id: 't-big-other',
+      user_id: 'u1',
+      account_id: 'bank-1',
+      type: 'expense',
+      amount: 4000,
+      category: 'Food',
+      exclude_from_spending: true,
+      date: '2026-12-08',
+    },
+  ],
+  loans,
+  loanPayments,
+  budgetSummaries: [{ budget_id: 'b1', category: null, monthly_limit: 10000, spent: 85000, remaining: 0 }],
+  selectedMonth: '2026-12',
+  currentMonthOverride: '2026-12',
+  spendingFilter: {
+    excludedCategories: ['Academic Fee'],
+    excludedTxIds: ['t1c'], // Also exclude Bills ₹700 via ID
+  },
+  netWorthFilter: {
+    excludedAccountIds: ['cash-1'], // Excludes Cash ₹2,000
+    excludeLent: true,              // Excludes Lent ₹8,000
+    excludeBorrowed: false,         // Keeps Borrowed ₹3,000
+  },
+});
+// Liquid in NW: 49200 (HDFC calibrated) only = 49200; Card Dues = 5000; Borrowed = 3000 => NW = 41200
+assert.equal(filteredSnap.liquidText, '₹49,200');
+assert.equal(filteredSnap.lentText, '₹0');
+assert.equal(filteredSnap.borrowedText, '−₹3,000');
+assert.equal(filteredSnap.cardDuesText, '₹5,000');
+assert.equal(filteredSnap.netWorthText, '₹41,200');
+// Spend: 3500 (Food) + 1500 (Travel) + 300 (Snacks) = 5300 (Academic Fee 75k, t-big-other 4k, t1c 700 all excluded!)
+assert.equal(filteredSnap.monthSpendText, '₹5,300');
+assert.equal(filteredSnap.budgetProgressLabelText, '₹5,300 of ₹10,000');
+assert.equal(filteredSnap.budgetPct, 53);
+assert.equal(filteredSnap.spendTopCategories.some((c) => c.name === 'Academic Fee'), false);
+assert.equal(filteredSnap.spendTopCategories.some((c) => c.name === 'Bills'), false);
+console.log('✅ Test 6 Passed: Spending exclusions & Net Worth customization reflected in widgets');
+
 console.log('ALL WIDGET SNAPSHOT TESTS PASSED');

@@ -44,6 +44,14 @@ const {
   findPairedCreditCardPayment,
   getCreditCardPaymentDisplayInfo,
   computeCashflowTotals,
+  computeMonthSpendingBreakdown,
+  isTxExcludedFromSpending,
+  isCategoryExcludedFromSpending,
+  recomputeBudgetSummariesWithFilters,
+  calculateSnapshotNetWorth,
+  filterAccountsForNetWorth,
+  isNetWorthFilterActive,
+  calculateHistoricalNetWorth,
 } = await import('./src/utils/financeMath.ts');
 
 const {
@@ -753,5 +761,177 @@ const customIncCats = mergeIncomeCategoriesWithDefaults(
 assert.deepEqual(customIncCats, ['Stipend', 'Pocket Money', 'Other']);
 
 console.log('✅ Test 6 Passed: Credit card bill pairing, income exclusion, and Pocket Money category defaults verified');
+
+// 7. Spending Exclusions, Budget Filtering, Net Worth Customization & Safe Sync Fallback
+const nwAccounts = [
+  { id: 'nw_bank', user_id: 'u1', name: 'SBI', type: 'bank', current_balance: 85000, calibrated_balance: null },
+  { id: 'nw_cash', user_id: 'u1', name: 'Cash', type: 'cash', current_balance: 5000, calibrated_balance: null },
+  { id: 'nw_cc', user_id: 'u1', name: 'HDFC Card', type: 'credit_card', current_balance: -4000, credit_limit: 50000, calibrated_balance: null },
+];
+const nwLoans = [
+  { id: 'nwl1', user_id: 'u1', person_name: 'Amit', principal: 6000, type: 'lent', status: 'pending', date: '2026-12-01', created_at: '', updated_at: '' },
+  { id: 'nwl2', user_id: 'u1', person_name: 'Neha', principal: 2000, type: 'borrowed', status: 'pending', date: '2026-12-02', created_at: '', updated_at: '' },
+];
+// Full NW = 85000 + 5000 - 4000 + 6000 - 2000 = 90000
+assert.equal(calculateNetWorth(nwAccounts, [], [], nwLoans, []), 90000);
+assert.equal(isNetWorthFilterActive({}), false);
+
+const nwFilter = {
+  excludedAccountIds: ['nw_bank'],
+  excludeLent: true,
+  excludeBorrowed: false,
+};
+assert.equal(isNetWorthFilterActive(nwFilter), true);
+assert.equal(filterAccountsForNetWorth(nwAccounts, nwFilter).length, 2);
+// Filtered NW = 5000 (cash) - 4000 (cc) + 0 (lent excluded) - 2000 (borrowed) = -1000
+assert.equal(calculateNetWorth(nwAccounts, [], [], nwLoans, [], nwFilter), -1000);
+
+// Snapshot Net Worth filter respects per-account + lent/borrowed toggles
+const sampleSnap = {
+  id: 'snap-dec',
+  user_id: 'u1',
+  month: '2026-11',
+  net_worth: 90000,
+  accounts_snapshot: [
+    { id: 'nw_bank', name: 'SBI', type: 'bank', current_balance: 85000 },
+    { id: 'nw_cash', name: 'Cash', type: 'cash', current_balance: 5000 },
+    { id: 'nw_cc', name: 'HDFC Card', type: 'credit_card', current_balance: -4000 },
+  ],
+  loans_snapshot: [
+    { id: 'nwl1', person_name: 'Amit', type: 'lent', amount: 6000, date: '2026-11-05' },
+    { id: 'nwl2', person_name: 'Neha', type: 'borrowed', amount: 2000, date: '2026-11-06' },
+  ],
+};
+assert.equal(calculateSnapshotNetWorth(sampleSnap, nwFilter), -1000);
+assert.equal(calculateSnapshotNetWorth(sampleSnap, {}), 90000);
+
+// Spending exclusions (per-category + per-transaction)
+const exclusionFilter = {
+  excludedCategories: ['navneet allen fee'],
+  excludedTxIds: ['tx_other_big'],
+};
+assert.equal(isCategoryExcludedFromSpending('Navneet Allen fee', exclusionFilter.excludedCategories), true);
+assert.equal(isCategoryExcludedFromSpending('Food', exclusionFilter.excludedCategories), false);
+
+const spendingTxs = [
+  { id: 'tx_fee', user_id: 'u1', account_id: 'nw_bank', type: 'expense', amount: 75200, category: 'Navneet Allen fee', note: 'Semester fee', date: '2026-12-03', source: 'manual', created_at: '' },
+  { id: 'tx_food', user_id: 'u1', account_id: 'nw_bank', type: 'expense', amount: 2361, category: 'Food', note: 'Tiffin', date: '2026-12-04', source: 'manual', created_at: '' },
+  { id: 'tx_other_big', user_id: 'u1', account_id: 'nw_bank', type: 'expense', amount: 5000, category: 'Other', note: 'Exam laptop repair', date: '2026-12-05', source: 'manual', created_at: '' },
+  { id: 'tx_other_small', user_id: 'u1', account_id: 'nw_bank', type: 'expense', amount: 400, category: 'Other', note: 'Stationery', date: '2026-12-06', source: 'manual', created_at: '' },
+  { id: 'tx_flag', user_id: 'u1', account_id: 'nw_bank', type: 'expense', amount: 1500, category: 'Shopping', note: 'Dad shirt', date: '2026-12-07', source: 'manual', exclude_from_spending: true, created_at: '' },
+];
+assert.equal(isTxExcludedFromSpending(spendingTxs[0], exclusionFilter), true);
+assert.equal(isTxExcludedFromSpending(spendingTxs[4], exclusionFilter), true);
+assert.equal(isTxExcludedFromSpending(spendingTxs[1], exclusionFilter), false);
+
+const breakdownHidden = computeMonthSpendingBreakdown({
+  transactions: spendingTxs,
+  categories: ['Food', 'Other', 'Shopping', 'Navneet Allen fee'],
+  month: '2026-12',
+  filter: exclusionFilter,
+  includeExcluded: false,
+});
+assert.equal(breakdownHidden.includedExpenseTotal, 2761); // 2361 (Food) + 400 (Other)
+assert.equal(breakdownHidden.excludedTotal, 81700); // 75200 + 5000 + 1500
+assert.equal(breakdownHidden.excludedTxCount, 3);
+assert.equal(breakdownHidden.categorySpendingMap['Food'], 2361);
+assert.equal(breakdownHidden.categorySpendingMap['Other'], 400);
+assert.equal(breakdownHidden.categorySpendingMap['Shopping'], 0);
+assert.equal(breakdownHidden.categorySpendingMap['Navneet Allen fee'] || 0, 0);
+assert.equal(breakdownHidden.excludedCategorySpendingMap['Navneet Allen fee'], 75200);
+assert.equal(breakdownHidden.excludedCategoryNames.includes('Navneet Allen fee'), true);
+
+const breakdownShownAll = computeMonthSpendingBreakdown({
+  transactions: spendingTxs,
+  categories: ['Food', 'Other', 'Shopping', 'Navneet Allen fee'],
+  month: '2026-12',
+  filter: exclusionFilter,
+  includeExcluded: true,
+});
+assert.equal(breakdownShownAll.categorySpendingMap['Navneet Allen fee'], 75200);
+assert.equal(breakdownShownAll.categorySpendingMap['Other'], 5400);
+assert.equal(breakdownShownAll.categorySpendingMap['Shopping'], 1500);
+assert.equal(breakdownShownAll.includedExpenseTotal, 2761); // Overall budget metric stays filtered
+
+// Budget summary recalculation: Overall excludes both category + per-tx; category budget keeps category total minus manual per-tx exclusions
+const recomputedBudgets = recomputeBudgetSummariesWithFilters(
+  [
+    { budget_id: 'b_all', user_id: 'u1', category: null, monthly_limit: 10000, spent: 84461, remaining: 0, spent_percentage: 845, month: '2026-12' },
+    { budget_id: 'b_fee', user_id: 'u1', category: 'Navneet Allen fee', monthly_limit: 80000, spent: 75200, remaining: 4800, spent_percentage: 94, month: '2026-12' },
+    { budget_id: 'b_other', user_id: 'u1', category: 'Other', monthly_limit: 2000, spent: 5400, remaining: 0, spent_percentage: 270, month: '2026-12' },
+  ],
+  spendingTxs,
+  '2026-12',
+  exclusionFilter
+);
+assert.equal(recomputedBudgets[0].spent, 2761);
+assert.equal(recomputedBudgets[0].remaining, 7239);
+assert.equal(recomputedBudgets[1].spent, 75200); // Explicit category budget still tracks Navneet Allen fee
+assert.equal(recomputedBudgets[2].spent, 400); // Manual tx excluded from Other budget
+
+// AI overview respects spendingFilter
+const aiSummaryFiltered = buildSpendingOverviewSummary({
+  selectedMonth: '2026-12',
+  formattedMonthLabel: 'December 2026',
+  monthTransactions: spendingTxs,
+  distinctCategoriesCount: 4,
+  isHistorical: false,
+  fullNetWorth: -1000,
+  liquidTotal: 5000,
+  totalLent: 0,
+  pendingLentCount: 0,
+  totalBorrowed: 2000,
+  pendingBorrowedCount: 1,
+  totalCreditDebt: 4000,
+  creditCardBilledDue: 4000,
+  creditCardUnbilledDue: 0,
+  totalCreditLimit: 50000,
+  totalAvailCredit: 46000,
+  budgetLimit: 10000,
+  budgetSpent: 2761,
+  spendingFilter: exclusionFilter,
+});
+assert.equal(aiSummaryFiltered.totalExpense, 2761);
+assert.equal(aiSummaryFiltered.topSpendingCategories.some((c) => c.category === 'Navneet Allen fee'), false);
+
+// insertTransactionSafe strips exclude_from_spending if DB schema does not have column yet
+resetSchemaCapabilitiesCache();
+const txFallbackPayloads = [];
+const mockSupabaseMissingExcludeCol = {
+  from() {
+    return {
+      insert(payload) {
+        txFallbackPayloads.push(payload);
+        return {
+          select() {
+            return {
+              single: async () => {
+                if ('exclude_from_spending' in payload) {
+                  return { data: null, error: { code: 'PGRST204', message: "Could not find the 'exclude_from_spending' column of 'transactions'" } };
+                }
+                return { data: { id: 'tx_saved', ...payload }, error: null };
+              },
+            };
+          },
+        };
+      },
+    };
+  },
+};
+const safeTxRes = await insertTransactionSafe(mockSupabaseMissingExcludeCol, {
+  user_id: 'u1',
+  account_id: 'nw_bank',
+  type: 'expense',
+  amount: 500,
+  category: 'Other',
+  note: 'Test',
+  date: '2026-12-08',
+  exclude_from_spending: true,
+});
+assert.equal(safeTxRes.error, null);
+assert.equal('exclude_from_spending' in txFallbackPayloads[0], true);
+assert.equal('exclude_from_spending' in txFallbackPayloads[1], false);
+
+console.log('✅ Test 7 Passed: Spending exclusions, budget filtering, net worth customization & safe sync fallback verified');
 
 console.log('\n🎉 ALL MOBILE + WEB SHARED SYNC TESTS PASSED!');

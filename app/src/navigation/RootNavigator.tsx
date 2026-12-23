@@ -128,16 +128,17 @@ export const RootNavigator = () => {
       return false;
     };
 
+    const expectedLeafRoute = params?.screen || screen;
     if (navigationRef.isReady()) {
       pendingNavRef.current = null;
       doNavigate();
       setTimeout(() => {
-        if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== screen) {
+        if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== expectedLeafRoute) {
           doNavigate();
         }
       }, 100);
       setTimeout(() => {
-        if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== screen) {
+        if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== expectedLeafRoute) {
           doNavigate();
         }
       }, 300);
@@ -271,6 +272,21 @@ export const RootNavigator = () => {
           routeTarget = {
             screen: 'AccountDetail',
             params: { accountId: matchedCard.id },
+          };
+        }
+      } else if (path === 'dashboard' || path === '') {
+        const sectionMatch = (queryPart || '').match(/(?:^|&)section=([^&]+)/i);
+        const section = sectionMatch ? decodeURIComponent(sectionMatch[1]).toLowerCase() : '';
+        if (section === 'spending_by_category') {
+          routeTarget = {
+            screen: 'MainTabs',
+            params: {
+              screen: 'Dashboard',
+              params: {
+                scrollToSection: 'spending_by_category',
+                scrollToken: Date.now(),
+              },
+            },
           };
         }
       }
@@ -677,6 +693,7 @@ export const RootNavigator = () => {
       onReady={() => {
         if (pendingNavRef.current) {
           const { screen, params } = pendingNavRef.current;
+          const expectedLeaf = params?.screen || screen;
           pendingNavRef.current = null;
           const attempt = (delay: number) => {
             setTimeout(() => {
@@ -687,7 +704,7 @@ export const RootNavigator = () => {
                   navigationRef.dispatch(CommonActions.navigate({ name: screen, params }));
                 }
                 setTimeout(() => {
-                  if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== screen) {
+                  if (navigationRef.isReady() && navigationRef.getCurrentRoute()?.name !== expectedLeaf) {
                     try {
                       (navigationRef as any).navigate(screen, params);
                     } catch {

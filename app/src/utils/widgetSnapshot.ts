@@ -7,9 +7,13 @@ import {
   calculateHistoricalNetWorth,
   calculateNetWorth,
   computeCashflowTotals,
+  filterAccountsForNetWorth,
   getAccountCalibrationStatus,
   getCurrentMonthString,
   getEffectiveAccountBalance,
+  isTxExcludedFromSpending,
+  type NetWorthFilterOptions,
+  type SpendingExclusionFilter,
 } from './financeMath';
 import { calculateOutstanding, fromPaise, toPaise } from './loans';
 
@@ -86,6 +90,8 @@ export interface BuildWidgetSnapshotInput {
   cachedCurrentMonthBudgetLimit?: number | null;
   accentHex?: string;
   currentMonthOverride?: string;
+  spendingFilter?: SpendingExclusionFilter | null;
+  netWorthFilter?: NetWorthFilterOptions | null;
 }
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -245,16 +251,29 @@ export const buildWidgetSnapshotPayload = (
 
   const activeMonth = input.currentMonthOverride || getCurrentMonthString();
   const { label: monthLabel, short: monthShort } = getMonthMeta(activeMonth);
-  const { accounts, transactions, loans, loanPayments, budgetSummaries, selectedMonth } = input;
+  const {
+    accounts,
+    transactions,
+    loans,
+    loanPayments,
+    budgetSummaries,
+    selectedMonth,
+    spendingFilter,
+    netWorthFilter,
+  } = input;
 
-  // 1. Liquid Cash & Bank (using effective calibrated balance when active)
-  const liquidAccounts = accounts.filter((a) => a.type === 'bank' || a.type === 'cash');
+  const includedAccounts = filterAccountsForNetWorth(accounts, netWorthFilter);
+
+  // 1. Liquid Cash & Bank (using effective calibrated balance when active & included in Net Worth)
+  const liquidAccounts = includedAccounts.filter((a) => a.type === 'bank' || a.type === 'cash');
   const liquidTotal = liquidAccounts.reduce((sum, a) => sum + getEffectiveAccountBalance(a), 0);
 
-  // 2. Active Lent / Borrowed from Loans
+  // 2. Active Lent / Borrowed from Loans (respecting Net Worth inclusions)
   let lentPaise = 0;
   let borrowedPaise = 0;
   for (const loan of loans) {
+    if (loan.type === 'lent' && netWorthFilter?.excludeLent) continue;
+    if (loan.type === 'borrowed' && netWorthFilter?.excludeBorrowed) continue;
     const outstanding = calculateOutstanding(loan, loanPayments);
     const outPaise = toPaise(outstanding);
     if (loan.type === 'borrowed') borrowedPaise += outPaise;
@@ -263,8 +282,8 @@ export const buildWidgetSnapshotPayload = (
   const totalLent = fromPaise(lentPaise);
   const totalBorrowed = fromPaise(borrowedPaise);
 
-  // 3. Credit Card debt & available credit limit
-  const creditAccounts = accounts.filter((a) => a.type === 'credit_card');
+  // 3. Credit Card debt & available credit limit (for included Net Worth cards)
+  const creditAccounts = includedAccounts.filter((a) => a.type === 'credit_card');
   const totalCreditLimit = creditAccounts.reduce((sum, a) => sum + Number(a.credit_limit || 0), 0);
   const totalCreditDebt = creditAccounts.reduce(
     (sum, a) => sum + Math.abs(Math.min(0, getEffectiveAccountBalance(a))),
@@ -285,7 +304,7 @@ export const buildWidgetSnapshotPayload = (
       : '₹0';
 
   // 4. Net Worth & Month-over-Month Delta (current running month)
-  const fullNetWorth = calculateNetWorth(accounts, [], transactions, loans, loanPayments);
+  const fullNetWorth = calculateNetWorth(accounts, [], transactions, loans, loanPayments, netWorthFilter);
   const prevMonthStr = getPreviousMonthString(activeMonth);
   let netWorthDeltaText = '';
   let netWorthDeltaDir: WidgetSnapshotPayload['netWorthDeltaDir'] = 'none';
@@ -297,7 +316,8 @@ export const buildWidgetSnapshotPayload = (
       transactions,
       prevMonthStr,
       loans,
-      loanPayments
+      loanPayments,
+      netWorthFilter
     );
     if (prevNetWorth !== 0 || fullNetWorth !== 0) {
       const diff = fullNetWorth - prevNetWorth;
@@ -321,14 +341,13 @@ export const buildWidgetSnapshotPayload = (
 
   // 5. Operating Monthly Spend & Budget (current calendar month only)
   const monthTxs = transactions.filter((t) => (t.date || '').startsWith(activeMonth));
-  const { totalExpense: budgetSpent } = computeCashflowTotals(monthTxs);
+  const { totalExpense: budgetSpent } = computeCashflowTotals(monthTxs, spendingFilter);
 
-  // Top 3 expense categories + donut chart slices (excluding Credit Card Payment)
+  // Top 3 expense categories + donut chart slices (excluding internal transfers & user exclusions)
   const categoryTotalsPaise = new Map<string, { label: string; paise: number }>();
   for (const tx of monthTxs) {
-    if (tx.type !== 'expense') continue;
+    if (tx.type !== 'expense' || isTxExcludedFromSpending(tx, spendingFilter)) continue;
     const rawCat = (tx.category || '').trim() || 'Other';
-    if (rawCat.toLowerCase() === 'credit card payment') continue;
     const key = rawCat.toLowerCase();
     const txPaise = toPaise(Number(tx.amount || 0));
     if (txPaise <= 0) continue;
